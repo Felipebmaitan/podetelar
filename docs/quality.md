@@ -145,6 +145,12 @@ Bitrate/profile-only edits use Apply settings and update the existing encoder ca
 
 The RTC sender has a stable 100 Mbps ceiling so a live change can raise the requested cap without replacing the SDK sender or widening a native SDK patch. The GPU encoder separately obeys the user's smaller requested cap and sampled congestion feedback. User-requested reductions and the first feedback apply immediately; subsequent feedback writes are coalesced to at most once a second. Live requested increases ramp in steps of 25% of the current target, with a minimum 0.5 Mbps step, until reaching the requested/feedback ceiling. A fresh keyframe accompanies a user bitrate edit so codec-header changes do not depend on old queued references. This reduces bursts into a subscriber's existing bandwidth estimate and avoids needless hardware reconfiguration on small frequent BWE changes, especially on the [pinned AMF implementation](https://github.com/GStreamer/gstreamer/blob/1.28.8/subprojects/gst-plugins-bad/sys/amfcodec/gstamfh265enc.cpp). Congestion may temporarily lower effective bitrate below the 1 Mbps requested minimum; it does not rewrite the requested value, resolution or FPS. This is a sampled encoder target, not a per-packet bandwidth limiter.
 
+On supported NVIDIA AV1, HEVC and H.264 encoders, the VBV is one frame's
+worth of the requested bitrate, rounded up to kbits. Congestion-driven bitrate
+updates keep that buffer size to avoid reinitializing the encoder. An explicit
+requested bitrate edit updates the buffer and requests a fresh keyframe in the
+existing publication.
+
 Raw GPU buffers pass through a drop-only frame-rate limiter and pipeline-clock synchronization before encoding, preserving their D3D11 memory. A high-refresh monitor cannot quietly drive the encoder above its chosen cadence. Small startup queues can affect very short output-rate averages; stable received-frame windows remain the acceptance measurement.
 
 ## Understanding the measurements

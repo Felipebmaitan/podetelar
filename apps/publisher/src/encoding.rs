@@ -124,6 +124,10 @@ impl Drop for Encoding {
     }
 }
 
+fn nvenc_vbv_kbits(requested_bps: u64, fps: u32) -> u32 {
+    requested_bps.div_ceil(u64::from(fps) * 1000) as u32
+}
+
 impl Encoding {
     pub fn rate(&self) -> RateControl {
         self.rate.clone()
@@ -335,6 +339,11 @@ impl Encoding {
             hardware.set_property_from_str("rc-mode", "cbr");
             hardware.set_property("bframes", 0_u32);
             hardware.set_property("zerolatency", true);
+            if hardware.find_property("vbv-buffer-size").is_some() {
+                // A temporary viewer cap must not size the buffer for the
+                // entire publication. Feedback can recover without reinitializing NVENC.
+                hardware.set_property("vbv-buffer-size", nvenc_vbv_kbits(mode.bitrate, mode.fps));
+            }
         } else {
             hardware.set_property_from_str(
                 "usage",
@@ -501,10 +510,12 @@ impl Encoding {
         let mut keyframe_count = 0;
         let mut feedback = None;
         let mut budget = EncoderBudget::new(counters.encoder_bitrate);
-        let reinitializing = self
-            .encoder
-            .factory()
+        let factory = self.encoder.factory();
+        let reinitializing = factory
+            .as_ref()
             .is_some_and(|f| f.name().starts_with("amf"));
+        let nvenc_vbv = factory.as_ref().is_some_and(|f| f.name().starts_with("nv"))
+            && self.encoder.find_property("vbv-buffer-size").is_some();
         let mut amf_budget =
             ReinitializingBudget::new(counters.encoder_bitrate, self.rate.requested());
         let mut first_feedback = false;
@@ -545,6 +556,12 @@ impl Encoding {
             let requested = self.rate.requested();
             let user_changed =
                 counters.requested_bitrate != 0 && requested != counters.requested_bitrate;
+            if nvenc_vbv && (user_changed || counters.requested_bitrate == 0) {
+                let buffer_kbits = nvenc_vbv_kbits(requested, self.mode.fps);
+                if self.encoder.property::<u32>("vbv-buffer-size") != buffer_kbits {
+                    self.encoder.set_property("vbv-buffer-size", buffer_kbits);
+                }
+            }
             if first_feedback
                 || requested != counters.requested_bitrate
                 || last_rate_update.elapsed() >= Duration::from_secs(1)

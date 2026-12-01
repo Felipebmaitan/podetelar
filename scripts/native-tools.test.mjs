@@ -46,11 +46,17 @@ for (const state of ["archive", "source"]) {
           "Invalid cached package",
         );
       else {
-        mkdirSync(join(root, ".local/native-sdk/livekit-0.10.1-recovery"), {
-          recursive: true,
-        });
+        mkdirSync(
+          join(root, ".local/native-sdk/livekit-0.10.1-smooth-playback"),
+          {
+            recursive: true,
+          },
+        );
         writeFileSync(
-          join(root, ".local/native-sdk/livekit-0.10.1-recovery/tampered.rs"),
+          join(
+            root,
+            ".local/native-sdk/livekit-0.10.1-smooth-playback/tampered.rs",
+          ),
           "Changed source",
         );
       }
@@ -104,11 +110,17 @@ for (const state of ["archive", "source"]) {
           "Changed archive",
         );
       } else {
-        mkdirSync(join(root, ".local/native-sdk/libwebrtc"), {
-          recursive: true,
-        });
+        mkdirSync(
+          join(root, ".local/native-sdk/libwebrtc-0.4.0-smooth-playback"),
+          {
+            recursive: true,
+          },
+        );
         writeFileSync(
-          join(root, ".local/native-sdk/libwebrtc/tampered.rs"),
+          join(
+            root,
+            ".local/native-sdk/libwebrtc-0.4.0-smooth-playback/tampered.rs",
+          ),
           "Changed source",
         );
       }

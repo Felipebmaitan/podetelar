@@ -888,6 +888,7 @@ async fn watch_fixture(request: WatchRequest) -> Result<()> {
                                     "lost": stat.received.packets_lost,
                                     "jitterSeconds": stat.received.jitter,
                                     "jitterBufferDelaySeconds": stat.inbound.jitter_buffer_delay,
+                                    "jitterBufferTargetDelaySeconds": stat.inbound.jitter_buffer_target_delay,
                                     "jitterBufferEmitted": stat.inbound.jitter_buffer_emitted_count,
                                     "decodeSeconds": stat.inbound.total_decode_time,
                                     "decodedFrames": stat.inbound.frames_decoded,

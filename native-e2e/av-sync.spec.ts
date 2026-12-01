@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 import { createTestRoom } from "../scripts/test-room.js";
 import { nativeRequest, toneFixtures } from "./fixtures.js";
 
-for (const codec of ["h264", "av1"] as const) {
+for (const codec of ["h264", "hevc", "av1"] as const) {
   test(`captured flash/click ${codec} event timing through native SFU playback`, async ({
     request,
     baseURL,
@@ -63,12 +63,22 @@ for (const codec of ["h264", "av1"] as const) {
         invitationUrl,
         seconds: 30,
         audiovisualTiming: true,
+        continuousWatch: true,
+        reconnectAfterSeconds: 15,
       });
       const [sent, received] = await Promise.all([
         sender.result,
         receiver.result,
       ]);
       const report = received as {
+        samples: {
+          recoveries: number;
+          mediaTiming: {
+            kind: string;
+            jitterBufferTargetDelaySeconds: number;
+            jitterBufferEmitted: number;
+          }[];
+        }[];
         audiovisualTiming: {
           available: boolean;
           pairedEvents: number;
@@ -82,6 +92,23 @@ for (const codec of ["h264", "av1"] as const) {
         testInfo.outputPath("av-events.json"),
         JSON.stringify({ codec, sent, received }),
       );
+      const recovered = report.samples.filter(
+        (sample) => sample.recoveries > 0,
+      );
+      expect(recovered.length).toBeGreaterThan(3);
+      for (const kind of ["audio", "video"]) {
+        const received = recovered
+          .flatMap((sample) => sample.mediaTiming)
+          .filter((stat) => stat.kind === kind && stat.jitterBufferEmitted > 0);
+        expect(received.length, `${kind} receiver stats`).toBeGreaterThan(3);
+        const mature = received.slice(-3);
+        for (const stat of mature) {
+          expect(
+            stat.jitterBufferTargetDelaySeconds / stat.jitterBufferEmitted,
+            `${kind} playout target in seconds`,
+          ).toBeGreaterThanOrEqual(0.07);
+        }
+      }
       expect(report.audiovisualTiming.available).toBe(true);
       expect(report.audiovisualTiming.pairedEvents).toBeGreaterThanOrEqual(8);
       expect(

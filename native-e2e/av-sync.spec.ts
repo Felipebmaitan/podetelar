@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 import { createTestRoom } from "../scripts/test-room.js";
 import { nativeRequest, toneFixtures } from "./fixtures.js";
 
-for (const codec of ["h264", "hevc", "av1"] as const) {
+for (const codec of ["h264", "h265", "av1"] as const) {
   test(`captured flash/click ${codec} event timing through native SFU playback`, async ({
     request,
     baseURL,
@@ -73,6 +73,10 @@ for (const codec of ["h264", "hevc", "av1"] as const) {
       const report = received as {
         samples: {
           recoveries: number;
+          syncGroups: {
+            pairedPublishers: number;
+            mismatchedPublishers: number;
+          };
           mediaTiming: {
             kind: string;
             jitterBufferTargetDelaySeconds: number;
@@ -96,6 +100,10 @@ for (const codec of ["h264", "hevc", "av1"] as const) {
         (sample) => sample.recoveries > 0,
       );
       expect(recovered.length).toBeGreaterThan(3);
+      for (const sample of recovered.slice(-3)) {
+        expect(sample.syncGroups.pairedPublishers).toBe(1);
+        expect(sample.syncGroups.mismatchedPublishers).toBe(0);
+      }
       for (const kind of ["audio", "video"]) {
         const received = recovered
           .flatMap((sample) => sample.mediaTiming)
@@ -103,10 +111,14 @@ for (const codec of ["h264", "hevc", "av1"] as const) {
         expect(received.length, `${kind} receiver stats`).toBeGreaterThan(3);
         const mature = received.slice(-3);
         for (const stat of mature) {
+          // WebRTC subtracts decode and render time from the video's reported
+          // jitter-buffer target. Only the audio stat reflects the full floor.
+          const target =
+            stat.jitterBufferTargetDelaySeconds / stat.jitterBufferEmitted;
           expect(
-            stat.jitterBufferTargetDelaySeconds / stat.jitterBufferEmitted,
+            target,
             `${kind} playout target in seconds`,
-          ).toBeGreaterThanOrEqual(0.07);
+          ).toBeGreaterThanOrEqual(kind === "audio" ? 0.07 : Number.EPSILON);
         }
       }
       expect(report.audiovisualTiming.available).toBe(true);

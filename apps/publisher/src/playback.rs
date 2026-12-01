@@ -22,6 +22,9 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
+// Give late packets time to arrive on both tracks in the same WebRTC sync group.
+const MINIMUM_PLAYOUT_DELAY: Duration = Duration::from_millis(75);
+
 pub const LIMIT_PREFIX: &str = "podetelar.limit.";
 pub const WATCH_PREFIX: &str = "podetelar.watch.";
 use crate::codec_policy::{self, Codecs};
@@ -725,6 +728,7 @@ impl Playback {
                     .watches
                     .get_mut(&id)
                     .context("Missing playback request.")?;
+                track.set_minimum_playout_delay(MINIMUM_PLAYOUT_DELAY);
                 let task = match track {
                     RemoteTrack::Video(track) => {
                         let (picture, presentation) = watch.begin_video(self.timing.clone());

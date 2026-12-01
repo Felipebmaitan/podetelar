@@ -158,6 +158,10 @@ Raw GPU buffers pass through a drop-only frame-rate limiter and pipeline-clock s
 The native UI distinguishes requested dimensions/FPS/bitrate, encoded output FPS/Mbps, effective encoder target, and actual outgoing video RTP Mbps/retransmissions to the SFU. The collector samples local aggregate RTC counters once a second with a bounded timeout; raw SDP, ICE credentials, candidates and room authority never enter UI snapshots. These sender facts do not prove what a friend decodes.
 
 Native playback uses the pinned WebRTC receiver and platform decoder adapter.
+Audio and video subscriptions use a shared default minimum playout target of
+75 ms. WebRTC can raise the delay on an impaired connection and synchronizes
+paired tracks using their negotiated stream association. The target is a buffer
+floor; actual playback latency also depends on the route and output devices.
 Windows supports hardware H.264/HEVC/AV1 and filters out SDK software formats;
 macOS uses hardware VideoToolbox decode and advertises AV1 only when supported. Frames pass
 through bounded queues into native UI textures. Audio uses output-only WebRTC

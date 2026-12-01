@@ -1,11 +1,11 @@
 [workspace]
 members = ["apps/publisher", "apps/portable"]
 resolver = "3"
-exclude = [".local/native-sdk/livekit-0.10.1-recovery", ".local/native-sdk/webrtc-sys", ".local/native-sdk/libwebrtc"]
+exclude = [".local/native-sdk/livekit-0.10.1-smooth-playback", ".local/native-sdk/webrtc-sys", ".local/native-sdk/libwebrtc-0.4.0-smooth-playback"]
 
 [patch.crates-io]
-libwebrtc = { path = ".local/native-sdk/libwebrtc" }
-livekit = { path = ".local/native-sdk/livekit-0.10.1-recovery" }
+libwebrtc = { path = ".local/native-sdk/libwebrtc-0.4.0-smooth-playback" }
+livekit = { path = ".local/native-sdk/livekit-0.10.1-smooth-playback" }
 webrtc-sys = { path = ".local/native-sdk/webrtc-sys" }
 
 [workspace.package]

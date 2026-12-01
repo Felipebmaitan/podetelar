@@ -20,7 +20,7 @@ const pin = JSON.parse(
   readFileSync(join(repository, "deploy/native-sdk.json"), "utf8"),
 );
 const base = join(repository, ".local/native-sdk");
-const destination = join(base, "livekit-0.10.1-recovery");
+const destination = join(base, "livekit-0.10.1-smooth-playback");
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 
 // Remove this patch when the pinned SDK announces NativeAudioSource's stereo
@@ -281,6 +281,34 @@ ${marker}`,
       ),
     );
   }
+  const remoteTrackFile = join(source, "src/room/track/remote_track.rs");
+  const remoteTrack = readFileSync(remoteTrackFile, "utf8").replaceAll(
+    "\r\n",
+    "\n",
+  );
+  const remoteTrackMarker = "impl RemoteTrack {\n";
+  if (remoteTrack.split(remoteTrackMarker).length !== 2)
+    throw new Error("Native playout adapter marker changed.");
+  writeFileSync(
+    remoteTrackFile,
+    remoteTrack.replace(
+      remoteTrackMarker,
+      remoteTrackMarker +
+        `    /// Apply the same playout floor to audio and video before playback starts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_minimum_playout_delay(&self, delay: std::time::Duration) {
+        let transceiver = match self {
+            Self::Audio(track) => track.transceiver(),
+            Self::Video(track) => track.transceiver(),
+        };
+        if let Some(transceiver) = transceiver {
+            transceiver.set_minimum_playout_delay(delay);
+        }
+    }
+
+`,
+    ),
+  );
   patchMediaRecovery(source);
   const actualTree = treeHash(source);
   if (actualTree !== pin.treeSha256)

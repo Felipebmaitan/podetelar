@@ -34,7 +34,7 @@ const tree = (directory) => {
   return digest.digest("hex");
 };
 const base = join(root, ".local/native-sdk");
-const destination = join(base, "libwebrtc");
+const destination = join(base, "libwebrtc-0.4.0-smooth-playback");
 if (existsSync(destination)) {
   if (tree(destination) !== pin.treeSha256)
     throw Error("Generated audio SDK differs from its pin.");
@@ -115,6 +115,12 @@ if (existsSync(destination)) {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn playback_generation(&self) -> u64 {
         self.handle.sys_handle.playback_generation()
+    }
+
+    /// Set the lower bound of libwebrtc's receiver buffer on its native track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_minimum_playout_delay(&self, delay: std::time::Duration) {
+        self.handle.sys_handle.receiver().set_jitter_buffer_minimum_delay(true, delay.as_secs_f64());
     }
 `,
     ),

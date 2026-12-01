@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { createTestRoom } from "../scripts/test-room.js";
 import { nativeRequest } from "./fixtures.js";
 
-for (const codec of ["av1", "h264"] as const) {
+for (const codec of ["av1", "h265", "h264"] as const) {
   test(`advanced settings bitrate applies to a live ${codec} publication`, async ({
     request,
     baseURL,

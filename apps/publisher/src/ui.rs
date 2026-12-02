@@ -129,6 +129,7 @@ enum SharingSetup {
 
 const SHARING_BUTTON_HEIGHT: f32 = 38.0;
 const PLAYBACK_CONTROLS_WIDTH: f32 = 114.0;
+pub(crate) const MACOS_TITLEBAR_HEIGHT: f32 = 32.0;
 
 struct CameraSettings {
     device_id: String,
@@ -168,6 +169,8 @@ struct SharingDock {
 }
 
 pub struct PublisherUi {
+    #[cfg(target_os = "macos")]
+    macos_titlebar: bool,
     following_client: crate::following::Client,
     following: crate::following::Follow,
     following_key: Option<String>,
@@ -282,6 +285,12 @@ impl PublisherUi {
         app
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_macos_titlebar(mut self) -> Self {
+        self.macos_titlebar = true;
+        self
+    }
+
     fn with_account_client(
         browser_link: Option<String>,
         account_client: crate::account::Client,
@@ -299,6 +308,8 @@ impl PublisherUi {
         });
         let link_result = link.map(crate::browser_links::Load::start);
         Self {
+            #[cfg(target_os = "macos")]
+            macos_titlebar: false,
             following_client: crate::following::Client::new(),
             following: Default::default(),
             following_key: None,
@@ -2614,16 +2625,26 @@ impl PublisherUi {
             theme::activate(effective);
         }
         #[cfg(target_os = "macos")]
-        if root
-            .ctx()
-            .input(|input| input.viewport().fullscreen == Some(false))
+        if self.macos_titlebar
+            && root
+                .ctx()
+                .input(|input| input.viewport().fullscreen == Some(false))
         {
             // The native window buttons do not scale with egui's zoom.
             egui::Panel::top("macos-titlebar")
-                .exact_size(32.0 / root.ctx().zoom_factor())
+                .exact_size(MACOS_TITLEBAR_HEIGHT / root.ctx().zoom_factor())
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(palette().canvas))
-                .show(root, |_| {});
+                .show(root, |ui| {
+                    let drag = ui.interact(
+                        ui.max_rect(),
+                        ui.scope_id().with("window-drag"),
+                        egui::Sense::drag(),
+                    );
+                    if drag.drag_started_by(egui::PointerButton::Primary) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                });
         }
         self.render_contents(root, frame);
         skin::paint_keyboard_focus(root.ctx());
@@ -4810,6 +4831,8 @@ mod tests {
     fn app() -> PublisherUi {
         gstreamer::init().expect("Test media runtime");
         PublisherUi {
+            #[cfg(target_os = "macos")]
+            macos_titlebar: false,
             following_client: crate::following::Client::disabled(),
             following: Default::default(),
             following_key: None,

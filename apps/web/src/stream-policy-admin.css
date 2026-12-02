@@ -561,7 +561,13 @@
 }
 
 .stream-policy .policy-cell.is-above-limit input::placeholder {
-  color: #85827a;
+  color: #8d8a82;
+  opacity: 1;
+}
+
+.stream-policy .policy-cell:focus-within input::placeholder,
+.stream-policy .policy-cell.is-above-limit:focus-within input::placeholder {
+  color: #b8b5ad;
   opacity: 1;
 }
 

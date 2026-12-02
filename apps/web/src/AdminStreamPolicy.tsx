@@ -191,8 +191,13 @@ function sameOptionalNumber(a: string, b: number | null | undefined): boolean {
   return parsed !== null && b != null && parsed === b;
 }
 
-function sameOptionalBitrate(a: string, b: number | null | undefined): boolean {
-  const parsed = parseBitrateBps(a);
+function sameOptionalBitrate(
+  a: string,
+  b: number | null | undefined,
+  min: number,
+  max: number,
+): boolean {
+  const parsed = parseBitrateBps(a, min, max);
   if (parsed === null && b == null) return true;
   return parsed !== null && b != null && parsed === b;
 }
@@ -204,6 +209,8 @@ function sameTargets(
     | undefined,
   resolutions: readonly number[],
   frameRates: readonly number[],
+  min: number,
+  max: number,
 ): boolean {
   const saved = new Map<string, number>();
   for (const target of savedTargets ?? []) {
@@ -212,7 +219,7 @@ function sameTargets(
   for (const resolution of resolutions) {
     for (const fps of frameRates) {
       const key = cellKey(resolution, fps);
-      const parsed = parseBitrateBps(draftMap[key] ?? "");
+      const parsed = parseBitrateBps(draftMap[key] ?? "", min, max);
       const existing = saved.get(key) ?? null;
       if (parsed === null && existing === null) continue;
       if (parsed !== existing) return false;
@@ -229,7 +236,7 @@ function isDraftDirty(
   if (Object.values(badInputs).some(Boolean)) return true;
   const { policy } = data;
   if (data.enforcement) {
-    if (!sameOptionalBitrate(draft.maxBitrate, policy.maxBitrateBps))
+    if (!sameOptionalBitrate(draft.maxBitrate, policy.maxBitrateBps, 1, 100))
       return true;
     if (!sameOptionalNumber(draft.maxResolution, policy.maxResolution))
       return true;
@@ -237,7 +244,12 @@ function isDraftDirty(
   }
   if (
     canEditCameraCap(data) &&
-    !sameOptionalBitrate(draft.maxCameraBitrate, policy.maxCameraBitrateBps)
+    !sameOptionalBitrate(
+      draft.maxCameraBitrate,
+      policy.maxCameraBitrateBps,
+      0.5,
+      8,
+    )
   ) {
     return true;
   }
@@ -247,6 +259,8 @@ function isDraftDirty(
       policy.automaticTargets,
       streamResolutions,
       streamFrameRates,
+      1,
+      100,
     )
   ) {
     return true;
@@ -257,6 +271,8 @@ function isDraftDirty(
       policy.cameraAutomaticTargets,
       cameraResolutions,
       cameraFrameRates,
+      0.5,
+      8,
     )
   ) {
     return true;
@@ -315,6 +331,23 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
       else delete next[name];
       return next;
     });
+  };
+
+  const syncFormInputValidity = (event: FormEvent<HTMLFormElement>) => {
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement &&
+      target.type === "number" &&
+      target.name
+    ) {
+      const bad = Boolean(target.validity.badInput);
+      if (bad !== Boolean(badInputs[target.name])) {
+        setInputBad(target.name, bad);
+        setSaved(false);
+        setError("");
+        setCanReloadError(false);
+      }
+    }
   };
 
   const clearBadPrefix = (prefix: string) => {
@@ -546,6 +579,7 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
           ref={formRef}
           className="stream-policy"
           noValidate
+          onInput={syncFormInputValidity}
           onSubmit={(event) => void save(event)}
         >
           <section

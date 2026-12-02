@@ -1,7 +1,7 @@
 # Working on PodeTelar
 
 - Read `CONTEXT.md` and the relevant guides in `docs/` before changing a feature's scope.
-- Use a separate branch and PR for each change. Autonomous implementation and merging are authorized after acceptance checks and approval from a fresh independent review subagent. Address review findings before merging. Do not replace unavailable hardware or deployment verification with claims based only on compilation or mocks.
+- Use a separate branch and PR for each change. Autonomous implementation and merging are authorized after acceptance checks and approval from a fresh independent review subagent. Always use GPT-6.2 sol (`gpt-6.2-sol`) as the reviewer, and address review findings before merging. Do not replace unavailable hardware or deployment verification with claims based only on compilation or mocks.
 - Keep application code MIT compatible. Bundled dependencies retain their own licenses; qualify native runtime distribution before introducing it.
 - Use Node 24 LTS and npm workspaces. `npm run check` covers formatting, types, API tests and builds. The documented Docker smoke and browser checks exercise actual HTTP and UI behavior.
 - Never open a visible terminal or console window. Run necessary build/test/development commands through hidden, noninteractive processes; shipped executables must launch as GUI applications.

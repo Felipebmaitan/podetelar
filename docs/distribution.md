@@ -66,6 +66,11 @@ The server checks size/hash at startup and permits only current room members.
 
 ## Runtime extraction
 
+Setup and full Windows updates put the runtime and corresponding sources
+in the installed version's `current/runtime` folder. The installed launcher
+uses those files directly. The first run of a version builds a local media
+registry in that folder while the app opens.
+
 The portable launcher extracts to
 `%LOCALAPPDATA%\PodeTelarPortable\<payload-sha256>`. It verifies the embedded
 archive, bounds extraction, rejects unsafe paths/reparse points and serializes

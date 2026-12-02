@@ -114,6 +114,26 @@ try {
     $env:LOCALAPPDATA = $junction
     [void](Finish-Portable (Start-Portable '--probe') $false)
     $env:LOCALAPPDATA = $localData
+    $portable = $copy
+    $stage = Join-Path $qualificationRoot 'Installed stage'
+    $installedData = Join-Path $qualificationRoot 'Installed profile'
+    New-Item -ItemType Directory -Path $stage, $installedData | Out-Null
+    [void](Finish-Portable (Start-Portable "--stage-install `"$stage`""))
+    $copy = Join-Path $stage 'PodeTelar.exe'
+    Assert-GuiSubsystem $copy
+    Assert-AppResources $copy
+    $env:LOCALAPPDATA = $installedData
+    foreach ($argument in @('--probe', '--bundled-probe')) {
+        $probe = (Finish-Portable (Start-Portable $argument)) | ConvertFrom-Json
+        if ($probe.runtime -notmatch '^GStreamer 1\.28\.8') { throw 'Installed runtime probe failed.' }
+    }
+    if (Test-Path -LiteralPath (Join-Path $installedData 'PodeTelarPortable')) { throw 'Installed launch created a portable runtime cache.' }
+    foreach ($file in $manifest.files.PSObject.Properties) {
+        $path = Join-Path $stage ('runtime/' + $file.Name)
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $file.Value) { throw "Staged file mismatch: $($file.Name)" }
+    }
+    $env:LOCALAPPDATA = $localData
+    $copy = $portable
     # Reject damage before attempting extraction; no UI dialog for CLI failures.
     # Resource inspection and Windows image loading can retain a handle to the
     # original executable after its process exits. Damage an unused copy so

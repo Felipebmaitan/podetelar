@@ -114,6 +114,7 @@ test("release staging includes Setup, full package, feed and verifiable checksum
     );
     assert.equal(manifest.updateFeed, config.updateFeed);
     assert.equal(manifest.embeddedPortable.publiclyDistributed, false);
+    assert.equal(manifest.runtimeLayout, "staged");
     assert.throws(release); // Immutable staging.
   }));
 

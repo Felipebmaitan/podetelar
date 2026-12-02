@@ -43,7 +43,7 @@ if (existsSync(output)) throw new Error("Installer output already exists.");
 const stage = join(root, ".local/installer-stage", version);
 if (existsSync(stage)) throw new Error("Installer staging already exists.");
 mkdirSync(stage, { recursive: true });
-copyFileSync(executable, join(stage, "PodeTelar.exe"));
+run(executable, ["--stage-install", stage]);
 copyFileSync(join(root, "LICENSE"), join(stage, "PodeTelar-MIT.txt"));
 run(
   "cargo",

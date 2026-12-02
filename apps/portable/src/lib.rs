@@ -19,6 +19,8 @@ const FOOTER_SIZE: u64 = 56;
 const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 1024 * 1024 * 1024;
 const EXTRACTION_BUFFER_SIZE: usize = 128 * 1024;
+#[cfg(windows)]
+const INSTALLED_MAGIC: &[u8; 16] = b"PODETELARINST01!";
 
 pub struct Bundle {
     payload: Mutex<Payload>,
@@ -142,7 +144,7 @@ impl Bundle {
                 "The runtime cache is incomplete. Move it aside and try again."
             );
             check_tree(&directory)?;
-            self.check_required(&directory)?;
+            check_required(&directory)?;
             return Ok(directory);
         }
         self.extract_new(&directory)?;
@@ -171,27 +173,33 @@ impl Bundle {
             .prefix(".podetelar-")
             .tempdir_in(parent)?;
         self.extract(staging.path())?;
-        self.check_required(staging.path())?;
+        check_required(staging.path())?;
         fs::write(staging.path().join(".complete"), &self.id)?;
         fs::rename(staging.path(), destination)?;
         Ok(())
     }
 
-    fn check_required(&self, root: &Path) -> Result<()> {
-        for path in [
-            "bin/podetelar-publisher.exe",
-            "libexec/gstreamer-1.0/gst-plugin-scanner.exe",
-            "notices/README.md",
-            "notices/sources/README.md",
-            "crt/msvcp140.dll",
-            "crt/vcruntime140.dll",
-            "crt/vcruntime140_1.dll",
-        ] {
-            ensure!(
-                root.join(path).is_file(),
-                "Portable runtime files are missing."
-            );
-        }
+    /// Installer build input. Keep the verified portable archive as the single
+    /// source for the launcher, media libraries and corresponding sources.
+    #[cfg(windows)]
+    pub fn stage_installed(&self, directory: &Path) -> Result<()> {
+        self.extract_new(&directory.join("runtime"))?;
+        let mut payload = self
+            .payload
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Portable payload lock failed."))?;
+        let prefix_length = payload.start;
+        payload.file.seek(SeekFrom::Start(0))?;
+        let mut launcher = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join("PodeTelar.exe"))?;
+        let length = std::io::copy(&mut (&mut payload.file).take(prefix_length), &mut launcher)?;
+        ensure!(
+            length == prefix_length,
+            "The launcher executable is incomplete."
+        );
+        launcher.write_all(INSTALLED_MAGIC)?;
         Ok(())
     }
 
@@ -248,6 +256,44 @@ impl Bundle {
         }
         Ok(())
     }
+}
+
+fn check_required(root: &Path) -> Result<()> {
+    for path in [
+        "bin/podetelar-publisher.exe",
+        "libexec/gstreamer-1.0/gst-plugin-scanner.exe",
+        "notices/README.md",
+        "notices/sources/README.md",
+        "crt/msvcp140.dll",
+        "crt/vcruntime140.dll",
+        "crt/vcruntime140_1.dll",
+    ] {
+        ensure!(
+            root.join(path).is_file(),
+            "Bundled runtime files are missing."
+        );
+    }
+    Ok(())
+}
+
+/// Only a launcher marked by staging can use a sibling runtime. An ordinary
+/// portable executable always goes through its embedded archive verification.
+#[cfg(windows)]
+pub fn installed_runtime(executable: &Path) -> Result<Option<PathBuf>> {
+    let mut file = File::open(executable)?;
+    if file.metadata()?.len() < INSTALLED_MAGIC.len() as u64 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-(INSTALLED_MAGIC.len() as i64)))?;
+    let mut marker = [0; INSTALLED_MAGIC.len()];
+    file.read_exact(&mut marker)?;
+    if &marker != INSTALLED_MAGIC {
+        return Ok(None);
+    }
+    let runtime = executable.with_file_name("runtime");
+    check_tree(&runtime).context("Check the installed runtime or reinstall PodeTelar.")?;
+    check_required(&runtime)?;
+    Ok(Some(runtime))
 }
 
 fn safe_name(name: &str) -> bool {

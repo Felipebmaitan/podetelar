@@ -2616,7 +2616,7 @@ impl PublisherUi {
         #[cfg(target_os = "macos")]
         if root
             .ctx()
-            .input(|input| input.viewport().fullscreen != Some(true))
+            .input(|input| input.viewport().fullscreen == Some(false))
         {
             // The native window buttons do not scale with egui's zoom.
             egui::Panel::top("macos-titlebar")

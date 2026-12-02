@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::JoinHandle,
 };
@@ -25,17 +26,21 @@ pub fn request_capture_permission() {
     }
 }
 
-fn helper() -> Result<std::path::PathBuf> {
-    let exe = std::env::current_exe()?;
-    if let Some(helper) = exe
+fn bundled_helper(executable: &Path) -> Option<PathBuf> {
+    executable
         .ancestors()
         .map(|path| path.join("MacOS/PodeTelar"))
-        .find(|path| path.is_file())
-    {
-        return Ok(helper);
-    }
-    Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/macos/PodeTelar.app/Contents/MacOS/PodeTelar"))
+        // The nested GUI and the outer capture helper have the same name.
+        .find(|path| path != executable && path.is_file())
+}
+
+fn helper() -> Result<PathBuf> {
+    Ok(
+        bundled_helper(&std::env::current_exe()?).unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/macos/PodeTelar.app/Contents/MacOS/PodeTelar")
+        }),
+    )
 }
 fn spawn(action: &str, request: &Value) -> Result<Child> {
     let mut child = Command::new(helper()?)
@@ -263,5 +268,25 @@ pub fn input(source: &Source) -> Result<gst::Element> {
         Ok(gst::ElementFactory::make("appsrc")
             .name("capture")
             .build()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_gui_selects_the_outer_capture_helper() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let contents = directory.path().join("PodeTelar.app/Contents");
+        let gui = contents.join("Helpers/PodeTelar.app/Contents/MacOS/PodeTelar");
+        let capture = contents.join("MacOS/PodeTelar");
+        for executable in [&gui, &capture] {
+            std::fs::create_dir_all(executable.parent().unwrap())?;
+            std::fs::File::create(executable)?;
+        }
+
+        assert_eq!(bundled_helper(&gui), Some(capture));
+        Ok(())
     }
 }

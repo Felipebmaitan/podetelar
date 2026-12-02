@@ -1,5 +1,17 @@
 # macOS Apple Silicon
 
+Download the macOS **Setup.pkg** from [GitHub Releases](https://github.com/Felipebmaitan/podetelar/releases/latest).
+Open it in Finder and follow macOS Installer. Launch **PodeTelar** from your
+home folder's Applications directory (`~/Applications`). Setup installs for
+your user without administrator credentials. To migrate from a previous disk
+image, quit PodeTelar, eject the image, and run Setup. For older releases that
+only provide a DMG, drag PodeTelar to Applications before ejecting the image.
+If you already have PodeTelar in the shared `/Applications` folder, you can keep
+using its in-app updater. To switch to the per-user installation, quit PodeTelar
+and move the old app bundle to Trash before running Setup.
+macOS may show a Gatekeeper prompt for unsigned previews. See
+[Apple's Gatekeeper guidance](https://support.apple.com/en-us/102445).
+
 The macOS port targets Apple Silicon (`arm64`) and macOS 14 or newer. It uses
 ScreenCaptureKit for display/window and application/system audio capture,
 GStreamer's hardware-only VideoToolbox H.264/HEVC encoders, a pinned WebRTC decoder
@@ -100,15 +112,16 @@ It does not qualify AV1 encoding on the Mac. Packaging also compares the built
 app's decoder set with a separate VideoToolbox query and rejects software AV1
 advertisement or any AV1 encoder. Hosted runners exercise their actual reported
 capability set, including absence of hardware AV1.
-The updater qualifier uses real packages/helpers with a process fixture; it
-separately checks Later, corrupted cache replacement and explicit restart.
+The updater qualifier installs a process fixture with macOS Installer in the
+current user's Applications directory. It checks Later, corrupted cache
+replacement, in-app restart and relaunch, and a manual Setup upgrade.
 Neither fixture substitutes for physical speaker/display timing or a fresh Mac.
 
 ## GitHub releases and updates
 
 The `macOS Apple Silicon` workflow runs on `macos-15` ARM64 for relevant PRs and
 workflow dispatch. Every published GitHub release builds the tagged source and
-attaches the `.dmg`, full `.nupkg`, `releases.osx-arm64.json`, macOS manifest and
+attaches Setup (`.pkg`), full `.nupkg`, `releases.osx-arm64.json`, macOS manifest and
 `SHA256SUMS-macos`. The tag must match `package.json` (`vX.Y.Z`). Run numbers create
 increasing internal preview versions. Existing Windows assets and the `preview`
 feed are preserved; macOS uses package ID `PodeTelarMac` and channel `osx-arm64`.
@@ -118,10 +131,11 @@ Later leaves the current version installed. The launcher verifies the full
 package's size and SHA-256, waits for the media process to exit, then invokes
 Velopack's macOS replacement helper. No invitation is passed to the updater.
 
-Current CI produces an ad hoc signed preview. Developer ID signing and Apple
-notarization require release credentials and are a distribution gate. Local
-packaging supports `MACOS_SIGN_IDENTITY` and an existing
-`MACOS_NOTARY_PROFILE`; this does not configure credentials in GitHub Actions.
-An ad hoc signature is not Developer ID signing or notarization. GitHub-hosted
-builds do not qualify GPU capture, permissions, audible output or a fresh-machine
-Gatekeeper/update experience.
+Current CI produces an unsigned preview installer with an ad hoc signed app.
+For Developer ID distribution, set `MACOS_SIGN_IDENTITY` to the Developer ID
+Application identity, `MACOS_INSTALLER_SIGN_IDENTITY` to the Developer ID
+Installer identity, and `MACOS_NOTARY_PROFILE` to an existing notarytool
+Keychain profile. The packager notarizes and staples the app used by the update
+feed, then signs, notarizes and staples Setup. GitHub Actions has no release
+credentials configured. GitHub-hosted builds do not qualify GPU capture,
+permissions, audible output or a fresh-machine Gatekeeper/update experience.

@@ -360,7 +360,7 @@ impl Controller {
             .name("podetelar-room".into())
             .spawn(move || {
                 let _completion = WorkerCompletion(closing.clone());
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if gstreamer::init().is_err() {
                     drop(receiver);
                     update(&state, |state| {

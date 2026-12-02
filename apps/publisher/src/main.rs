@@ -103,9 +103,11 @@ fn run() -> Result<()> {
         diagnostics::enable();
     }
     let action = std::env::args().nth(1);
-    // Windows GUI launches initialize media on the room worker. Command-line
+    // Windows and macOS GUI launches initialize media on the room worker. Command-line
     // tools still need the runtime before running their first media operation.
-    if !cfg!(windows) || !matches!(action.as_deref(), None | Some("--browser-link")) {
+    if !cfg!(any(windows, target_os = "macos"))
+        || !matches!(action.as_deref(), None | Some("--browser-link"))
+    {
         gstreamer::init()
             .context("GStreamer could not initialize. Check the native runtime installation.")?;
     }

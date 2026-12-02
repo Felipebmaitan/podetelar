@@ -65,11 +65,20 @@ jobs:
       - run: cargo clippy --locked --manifest-path apps/installed-launcher/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path apps/installed-launcher/Cargo.toml
       - run: node scripts/qualify-macos-updates.mjs
-      - name: Package self-contained macOS app and update feed
+      - name: Build the macOS installer and update feed
         run: npm run native:package:macos
         env:
           INSTALLER_BUILD_NUMBER: ${{ github.run_number }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+      - name: Verify the release installer
+        run: |
+          set -euo pipefail
+          pkg=$(node -p "require('./.local/macos/latest-release.json').installer")
+          installer -allowUntrusted -pkg "$pkg" -target CurrentUserHomeDirectory
+          app="$HOME/Applications/PodeTelar.app"
+          codesign --verify --deep --strict "$app"
+          test -x "$app/Contents/MacOS/UpdateMac"
+          test -f "$app/Contents/Resources/sq.version"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
@@ -99,6 +108,8 @@ jobs:
           [[ ${#checksums[@]} == 1 ]]
           cd "$(dirname -- "${checksums[0]}")"
           sha256sum --check --strict SHA256SUMS-macos
-          assets=(*.dmg *-full.nupkg releases.osx-arm64.json macos-manifest.json SHA256SUMS-macos)
-          [[ ${#assets[@]} == 5 ]]
-          gh release upload "$RELEASE_TAG" "${assets[@]}"
+          installers=(*-macOS-arm64-Setup.pkg)
+          packages=(*-full.nupkg)
+          [[ ${#installers[@]} == 1 && ${#packages[@]} == 1 ]]
+          gh release upload "$RELEASE_TAG" "${installers[0]}" "${packages[0]}" \
+            releases.osx-arm64.json macos-manifest.json SHA256SUMS-macos

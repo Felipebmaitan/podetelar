@@ -5,7 +5,6 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
@@ -18,6 +17,7 @@ import {
 } from "./macos-runtime.mjs";
 import { macosRelease, releaseVersion } from "./macos-release.mjs";
 import { macosNotices } from "./macos-notices.mjs";
+import { buildMacosInstaller } from "./macos-setup.mjs";
 import { installerUpdateFeed } from "./installer-feed.mjs";
 if (process.platform !== "darwin" || process.arch !== "arm64")
   throw new Error("Package on Apple Silicon macOS.");
@@ -46,6 +46,13 @@ const version = releaseVersion(
 const build = process.env.INSTALLER_BUILD_NUMBER;
 if (!/^[1-9]\d{0,8}$/.test(build ?? ""))
   throw new Error("Set an increasing INSTALLER_BUILD_NUMBER.");
+const identity = process.env.MACOS_SIGN_IDENTITY || "-";
+const installerIdentity = process.env.MACOS_INSTALLER_SIGN_IDENTITY;
+const notaryProfile = process.env.MACOS_NOTARY_PROFILE;
+if (notaryProfile && (identity === "-" || !installerIdentity))
+  throw new Error(
+    "Notarization requires MACOS_SIGN_IDENTITY and MACOS_INSTALLER_SIGN_IDENTITY.",
+  );
 const internalVersion = `${version}-preview.${build}`;
 const config = {
   packageId: "PodeTelarMac",
@@ -234,7 +241,6 @@ writeFileSync(
   join(notices, "runtime-inputs.json"),
   JSON.stringify({ pin, originals }, null, 2) + "\n",
 );
-const identity = process.env.MACOS_SIGN_IDENTITY || "-";
 for (const path of [...copied.keys()].filter(
   (path) => path !== join(executables, "PodeTelar"),
 ))
@@ -310,6 +316,8 @@ run("dotnet", [
   identity,
   "--signEntitlements",
   "deploy/macos/app.entitlements",
+  "--signDisableDeep",
+  ...(notaryProfile ? ["--notaryProfile", notaryProfile] : []),
 ]);
 const publicDir = join(destination, "public");
 mkdirSync(publicDir);
@@ -326,41 +334,28 @@ const full = macosRelease(packages, config.packageId, internalVersion);
 add(join(packages, full.FileName));
 add(join(packages, "releases.osx-arm64.json"));
 // vpk's portable zip contains the final update helper/manifest and signed app.
-// Build a DMG from that same packaged app, so installer and updates are identical.
-const unpack = join(destination, "dmg");
+// Install that same packaged app so the first launch can already check for updates.
+const unpack = join(destination, "installer-payload");
 mkdirSync(unpack);
 const portable = readdirSync(packages).find((name) =>
   name.endsWith("-Portable.zip"),
 );
 if (!portable) throw new Error("Missing packaged macOS app.");
 run("ditto", ["-xk", join(packages, portable), unpack]);
-if (!existsSync(join(unpack, "PodeTelar.app/Contents/MacOS/UpdateMac")))
+const packagedApp = join(unpack, "PodeTelar.app");
+if (!existsSync(join(packagedApp, "Contents/MacOS/UpdateMac")))
   throw new Error("macOS update helper missing.");
-symlinkSync("/Applications", join(unpack, "Applications"));
-const dmg = join(destination, `PodeTelar-v${version}-macOS-arm64.dmg`);
-run("hdiutil", [
-  "create",
-  "-quiet",
-  "-volname",
-  "PodeTelar",
-  "-srcfolder",
-  unpack,
-  "-format",
-  "UDZO",
-  dmg,
-]);
-if (process.env.MACOS_NOTARY_PROFILE) {
-  run("xcrun", [
-    "notarytool",
-    "submit",
-    dmg,
-    "--keychain-profile",
-    process.env.MACOS_NOTARY_PROFILE,
-    "--wait",
-  ]);
-  run("xcrun", ["stapler", "staple", dmg]);
-}
-add(dmg);
+run("codesign", ["--verify", "--deep", "--strict", packagedApp]);
+if (notaryProfile) run("xcrun", ["stapler", "validate", packagedApp]);
+const installer = join(
+  destination,
+  `PodeTelar-v${version}-macOS-arm64-Setup.pkg`,
+);
+buildMacosInstaller(packagedApp, installer, {
+  identity: installerIdentity,
+  notaryProfile,
+});
+add(installer);
 const manifest = {
   name: config.title,
   version,
@@ -373,7 +368,8 @@ const manifest = {
   updateFeed: feed,
   updateChannel: "osx-arm64",
   signed: identity !== "-",
-  notarized: Boolean(process.env.MACOS_NOTARY_PROFILE),
+  installerSigned: Boolean(installerIdentity),
+  notarized: Boolean(notaryProfile),
   assets,
 };
 writeFileSync(
@@ -395,7 +391,7 @@ writeFileSync(
 writeFileSync(
   join(root, ".local/macos/latest-release.json"),
   JSON.stringify(
-    { destination, publicDir, app: join(unpack, "PodeTelar.app") },
+    { destination, publicDir, app: packagedApp, installer },
     null,
     2,
   ) + "\n",

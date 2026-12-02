@@ -19,11 +19,12 @@ Get the installer for your platform from [GitHub Releases](https://github.com/Fe
 - **Windows x64:** use Setup for a per-user installation with shortcuts and room links.
   Built-in update controls are available starting with v0.1.2; earlier versions need
   one manual Setup upgrade. See [Windows distribution](docs/distribution.md).
-- **macOS Apple Silicon, macOS 14+:** use the DMG. Intel Macs are not supported.
+- **macOS Apple Silicon, macOS 14+:** open Setup.pkg to install for your user.
+  Launch PodeTelar from `~/Applications` for built-in updates.
   See [macOS installation and development](docs/macos.md).
 
-These are preview builds. Windows installers are unsigned; macOS builds are ad hoc
-signed, without Apple notarization. Check the published checksums. Hardware support
+These are preview builds. The installers are unsigned and the macOS app is ad hoc
+signed. Check the published checksums. Hardware support
 and remaining qualification limits are described in the platform guides.
 
 Open a room invitation from a friend or the optional Discord `/stream` and `/telar`

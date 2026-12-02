@@ -202,6 +202,7 @@
   "Invitation URL must not contain credentials or a query.": "O convite não deve conter credenciais nem parâmetros de consulta.",
   "The link must contain a room invitation.": "O link deve conter um convite de sala.",
   "Could not initialize secure room access.": "Não foi possível iniciar o acesso seguro à sala.",
+  "Could not initialize the media runtime. Try reinstalling PodeTelar.": "Não foi possível iniciar o sistema de mídia. Tente reinstalar o PodeTelar.",
   "Room access was denied. Check your invitation or join again.": "Acesso negado. Verifique seu convite ou entre novamente.",
   "Too many room requests. Wait a minute and try again.": "Muitas solicitações. Aguarde um minuto e tente novamente.",
   "The room server could not complete that request.": "O servidor não conseguiu concluir a solicitação.",

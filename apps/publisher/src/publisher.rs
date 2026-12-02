@@ -245,10 +245,17 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
+    pub fn joining(&self) -> bool {
+        self.connection == "connecting"
+            || (self.connection == "disconnected" && self.busy && self.operation == JOINING_ROOM)
+    }
+
     pub fn any_sharing(&self) -> bool {
         self.sharing || self.camera_sharing
     }
 }
+
+const JOINING_ROOM: &str = "Joining room…";
 
 pub enum Command {
     Join {
@@ -353,6 +360,17 @@ impl Controller {
             .name("podetelar-room".into())
             .spawn(move || {
                 let _completion = WorkerCompletion(closing.clone());
+                #[cfg(windows)]
+                if gstreamer::init().is_err() {
+                    drop(receiver);
+                    update(&state, |state| {
+                        state.busy = false;
+                        state.error =
+                            "Could not initialize the media runtime. Try reinstalling PodeTelar."
+                                .into();
+                    });
+                    return;
+                }
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build();
@@ -429,7 +447,7 @@ impl Controller {
         }
         let join = matches!(command, Command::Join { .. }).then(|| self.join_cancellation.ticket());
         let operation = match &command {
-            Command::Join { .. } => "Joining room…",
+            Command::Join { .. } => JOINING_ROOM,
             Command::Start { .. } | Command::StartCamera { .. } => "Starting your stream…",
             Command::Apply { .. } => "Applying stream settings…",
             Command::Stop | Command::StopCamera => "Stopping your stream…",
@@ -459,6 +477,9 @@ impl Controller {
         }
         // Publish pending state before the worker can report completion.
         update(&self.snapshot, |state| {
+            if self.commands.is_closed() {
+                return;
+            }
             if self
                 .commands
                 .try_send(QueuedCommand {
@@ -1556,10 +1577,12 @@ async fn worker(
             state.cameras_ready = true;
         });
     };
+    let encoders = crate::encoding::encoders();
+    let applications = audio::applications();
     update(&snapshot, |state| {
         state.sources = sources.iter().map(|source| source.info.clone()).collect();
-        state.encoders = crate::encoding::encoders();
-        match audio::applications() {
+        state.encoders = encoders;
+        match applications {
             Ok(applications) => state.applications = applications,
             Err(_) => {
                 state.error =

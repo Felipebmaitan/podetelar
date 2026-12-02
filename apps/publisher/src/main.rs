@@ -102,9 +102,14 @@ fn run() -> Result<()> {
     if std::env::var("PODETELAR_DIAGNOSTICS").as_deref() == Ok("1") {
         diagnostics::enable();
     }
-    gstreamer::init()
-        .context("GStreamer could not initialize. Check the native runtime installation.")?;
-    match std::env::args().nth(1).as_deref() {
+    let action = std::env::args().nth(1);
+    // Windows GUI launches initialize media on the room worker. Command-line
+    // tools still need the runtime before running their first media operation.
+    if !cfg!(windows) || !matches!(action.as_deref(), None | Some("--browser-link")) {
+        gstreamer::init()
+            .context("GStreamer could not initialize. Check the native runtime installation.")?;
+    }
+    match action.as_deref() {
         Some("--profile-fixture") => {
             let mut input = String::new();
             std::io::stdin().take(8193).read_to_string(&mut input)?;

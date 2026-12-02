@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -18,6 +18,7 @@ mod windows;
 const FOOTER_SIZE: u64 = 56;
 const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 1024 * 1024 * 1024;
+const EXTRACTION_BUFFER_SIZE: usize = 128 * 1024;
 
 pub struct Bundle {
     payload: Mutex<Payload>,
@@ -200,7 +201,10 @@ impl Bundle {
             .lock()
             .map_err(|_| anyhow::anyhow!("Portable payload lock failed."))?;
         payload.seek(SeekFrom::Start(0))?;
-        let mut zip = zip::ZipArchive::new(&mut *payload)?;
+        let mut zip = zip::ZipArchive::new(BufReader::with_capacity(
+            EXTRACTION_BUFFER_SIZE,
+            &mut *payload,
+        ))?;
         ensure!(zip.len() <= 20_000, "Portable payload has too many files.");
         let mut seen = HashSet::new();
         let mut total = 0u64;
@@ -232,7 +236,8 @@ impl Bundle {
                 "Portable payload expands beyond its limit."
             );
             fs::create_dir_all(path.parent().context("Invalid payload path.")?)?;
-            let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
+            let output = OpenOptions::new().write(true).create_new(true).open(path)?;
+            let mut output = BufWriter::with_capacity(EXTRACTION_BUFFER_SIZE, output);
             let declared = entry.size();
             let copied = std::io::copy(&mut entry.by_ref().take(declared + 1), &mut output)?;
             ensure!(
@@ -291,19 +296,7 @@ fn safe_name(name: &str) -> bool {
 pub fn check_ancestors(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
-            Ok(metadata) => {
-                #[cfg(windows)]
-                let redirected = {
-                    use std::os::windows::fs::MetadataExt;
-                    metadata.file_attributes() & 0x400 != 0
-                };
-                #[cfg(not(windows))]
-                let redirected = metadata.file_type().is_symlink();
-                ensure!(
-                    !redirected,
-                    "The runtime path contains a link or reparse point."
-                );
-            }
+            Ok(metadata) => reject_redirected(&metadata)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -311,14 +304,38 @@ pub fn check_ancestors(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_tree(path: &Path) -> Result<()> {
-    check_ancestors(path)?;
-    if path.is_dir() {
-        for entry in fs::read_dir(path)? {
-            check_tree(&entry?.path())?;
-        }
-    }
+fn reject_redirected(metadata: &fs::Metadata) -> Result<()> {
+    #[cfg(windows)]
+    let redirected = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let redirected = metadata.file_type().is_symlink();
+    ensure!(
+        !redirected,
+        "The runtime path contains a link or reparse point."
+    );
     Ok(())
+}
+
+fn check_tree(path: &Path) -> Result<()> {
+    fn check_entry(path: &Path, metadata: fs::Metadata) -> Result<()> {
+        reject_redirected(&metadata)?;
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                // Windows directory enumeration already supplies this metadata.
+                check_entry(&entry.path(), entry.metadata()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    if let Some(parent) = path.parent() {
+        check_ancestors(parent)?;
+    }
+    check_entry(path, fs::symlink_metadata(path)?)
 }
 
 /// Clear developer/foreign media search paths while retaining normal OS context.

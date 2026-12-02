@@ -1,4 +1,10 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type RefObject,
+} from "react";
 import {
   cameraFrameRates,
   cameraResolutions,
@@ -98,10 +104,54 @@ function parseOptionalNumber(raw: string): number | null {
   return Number.isFinite(value) ? value : Number.NaN;
 }
 
-function parseBitrateBps(raw: string): number | null {
+function parseBitrateBps(
+  raw: string,
+  min?: number,
+  max?: number,
+): number | null {
   const mbps = parseOptionalNumber(raw);
   if (mbps === null) return null;
-  return Number.isFinite(mbps) ? Math.round(mbps * 1_000_000) : Number.NaN;
+  if (
+    !Number.isFinite(mbps) ||
+    (min !== undefined && mbps < min) ||
+    (max !== undefined && mbps > max)
+  ) {
+    return Number.NaN;
+  }
+  return Math.round(mbps * 1_000_000);
+}
+
+function clearBadDomInputs(form: HTMLFormElement | null, prefix?: string) {
+  if (!form) return;
+  for (const element of Array.from(form.elements)) {
+    if (!(element instanceof HTMLInputElement)) continue;
+    if (prefix && !element.name.startsWith(prefix)) continue;
+    if (element.validity.badInput) element.value = "";
+  }
+}
+
+function findFirstInvalidInput(form: HTMLFormElement): HTMLInputElement | null {
+  for (const element of Array.from(form.elements)) {
+    if (
+      !(element instanceof HTMLInputElement) ||
+      element.type !== "number" ||
+      element.disabled ||
+      element.matches(":disabled")
+    ) {
+      continue;
+    }
+    if (element.validity.badInput) return element;
+    const min = element.min ? Number(element.min) : undefined;
+    const max = element.max ? Number(element.max) : undefined;
+    if (
+      min !== undefined &&
+      max !== undefined &&
+      isOutOfRange(element.value, min, max)
+    ) {
+      return element;
+    }
+  }
+  return null;
 }
 
 function isOutOfRange(raw: string, min: number, max: number): boolean {
@@ -171,7 +221,12 @@ function sameTargets(
   return true;
 }
 
-function isDraftDirty(draft: PolicyDraft, data: PolicyResponse): boolean {
+function isDraftDirty(
+  draft: PolicyDraft,
+  data: PolicyResponse,
+  badInputs: Record<string, boolean>,
+): boolean {
+  if (Object.values(badInputs).some(Boolean)) return true;
   const { policy } = data;
   if (data.enforcement) {
     if (!sameOptionalBitrate(draft.maxBitrate, policy.maxBitrateBps))
@@ -212,20 +267,27 @@ function isDraftDirty(draft: PolicyDraft, data: PolicyResponse): boolean {
 export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
   const [data, setData] = useState<PolicyResponse>();
   const [draft, setDraft] = useState<PolicyDraft>();
+  const [badInputs, setBadInputs] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
   const [canReloadError, setCanReloadError] = useState(false);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const formRef = useRef<HTMLFormElement>(null);
+  const firstScreenTargetRef = useRef<HTMLInputElement>(null);
+  const firstCameraTargetRef = useRef<HTMLInputElement>(null);
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     const abort = new AbortController();
     if (loadAttempt > 0) setReloading(true);
     request<PolicyResponse>(endpoint, { signal: abort.signal })
       .then((response) => {
+        clearBadDomInputs(formRef.current);
         setData(response);
         setDraft(draftFromPolicy(response.policy));
+        setBadInputs({});
         setError("");
         setCanReloadError(false);
       })
@@ -245,6 +307,27 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadAttempt]);
 
+  const setInputBad = (name: string, bad: boolean) => {
+    setBadInputs((current) => {
+      if (Boolean(current[name]) === bad) return current;
+      const next = { ...current };
+      if (bad) next[name] = true;
+      else delete next[name];
+      return next;
+    });
+  };
+
+  const clearBadPrefix = (prefix: string) => {
+    clearBadDomInputs(formRef.current, prefix);
+    setBadInputs((current) => {
+      const next: Record<string, boolean> = {};
+      for (const [key, value] of Object.entries(current)) {
+        if (!key.startsWith(prefix)) next[key] = value;
+      }
+      return next;
+    });
+  };
+
   const updateDraft = (updater: (current: PolicyDraft) => PolicyDraft) => {
     setDraft((current) => (current ? updater(current) : current));
     setSaved(false);
@@ -259,32 +342,48 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
     setError("");
     setCanReloadError(false);
 
+    const firstInvalid = findFirstInvalidInput(event.currentTarget);
+    if (firstInvalid) {
+      setError(
+        "Enter stream bitrates from 1 to 100 Mbps and camera bitrates from 0.5 to 8 Mbps.",
+      );
+      setCanReloadError(false);
+      firstInvalid.focus();
+      return;
+    }
+
     const collectTargets = (
       map: TargetMap,
       resolutions: readonly number[],
       frameRates: readonly number[],
+      min: number,
+      max: number,
     ) =>
       resolutions.flatMap((resolution) =>
         frameRates.flatMap((fps) => {
           const bitrateBps = parseBitrateBps(
             map[cellKey(resolution, fps)] ?? "",
+            min,
+            max,
           );
           return bitrateBps === null ? [] : [{ resolution, fps, bitrateBps }];
         }),
       );
 
     const maxCameraBitrateBps = canEditCameraCap(data)
-      ? parseBitrateBps(draft.maxCameraBitrate)
+      ? parseBitrateBps(draft.maxCameraBitrate, 0.5, 8)
       : data.policy.maxCameraBitrateBps;
     const cameraAutomaticTargets = collectTargets(
       draft.cameraTargets,
       cameraResolutions,
       cameraFrameRates,
+      0.5,
+      8,
     );
     const parsed = streamPolicySchema.safeParse({
       revision: data.policy.revision,
       maxBitrateBps: data.enforcement
-        ? parseBitrateBps(draft.maxBitrate)
+        ? parseBitrateBps(draft.maxBitrate, 1, 100)
         : data.policy.maxBitrateBps,
       maxResolution: data.enforcement
         ? parseOptionalNumber(draft.maxResolution)
@@ -296,6 +395,8 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
         draft.screenTargets,
         streamResolutions,
         streamFrameRates,
+        1,
+        100,
       ),
       ...(maxCameraBitrateBps != null || data.policy.maxCameraBitrateBps != null
         ? { maxCameraBitrateBps }
@@ -320,8 +421,10 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
         method: "PUT",
         body: JSON.stringify(parsed.data),
       });
+      clearBadDomInputs(formRef.current);
       setData(next);
       setDraft(draftFromPolicy(next.policy));
+      setBadInputs({});
       setSaved(true);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) onExpired();
@@ -340,20 +443,28 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
 
   const policy = data?.policy;
   const locked = busy || reloading;
-  const dirty = data && draft ? isDraftDirty(draft, data) : false;
+  const dirty = data && draft ? isDraftDirty(draft, data, badInputs) : false;
 
   const activeLimitCount =
     draft && data
-      ? [draft.maxBitrate.trim(), draft.maxResolution, draft.maxFps].filter(
-          Boolean,
-        ).length
+      ? [
+          draft.maxBitrate.trim() || badInputs.maxBitrate ? "1" : "",
+          draft.maxResolution,
+          draft.maxFps,
+        ].filter(Boolean).length
       : 0;
   const screenCustomCount = draft
     ? countCustomCells(draft.screenTargets, streamResolutions, streamFrameRates)
     : 0;
+  const screenHasBadInput = Object.keys(badInputs).some(
+    (key) => key.startsWith("target-") && badInputs[key],
+  );
   const cameraCustomCount = draft
     ? countCustomCells(draft.cameraTargets, cameraResolutions, cameraFrameRates)
     : 0;
+  const cameraHasBadInput = Object.keys(badInputs).some(
+    (key) => key.startsWith("camera-target-") && badInputs[key],
+  );
 
   const activeMaxResolution =
     data?.enforcement && draft?.maxResolution
@@ -362,11 +473,11 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
   const activeMaxFps =
     data?.enforcement && draft?.maxFps ? Number(draft.maxFps) : null;
   const activeMaxScreenBitrate =
-    data?.enforcement && draft
+    data?.enforcement && draft && !badInputs.maxBitrate
       ? validBitrateMbps(draft.maxBitrate, 1, 100)
       : null;
   const activeMaxCameraInput =
-    data?.cameraEnforcement && draft
+    data?.cameraEnforcement && draft && !badInputs.maxCameraBitrate
       ? validBitrateMbps(draft.maxCameraBitrate, 0.5, 8)
       : null;
   const activeEffectiveCameraCap =
@@ -375,16 +486,18 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
       : (activeMaxCameraInput ?? activeMaxScreenBitrate);
 
   const maxBitrateInvalid =
-    draft != null && isOutOfRange(draft.maxBitrate, 1, 100);
+    Boolean(badInputs.maxBitrate) ||
+    (draft != null && isOutOfRange(draft.maxBitrate, 1, 100));
   const maxCameraBitrateInvalid =
-    draft != null && isOutOfRange(draft.maxCameraBitrate, 0.5, 8);
+    Boolean(badInputs.maxCameraBitrate) ||
+    (draft != null && isOutOfRange(draft.maxCameraBitrate, 0.5, 8));
 
   const enforcementStatusLabel = !data
     ? null
     : data.enforcement && data.cameraEnforcement
       ? "Enforcement active"
       : data.enforcement
-        ? "Screen enforcement only"
+        ? "Stream limits configured"
         : "Enforcement unavailable";
 
   return (
@@ -430,6 +543,7 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
 
       {policy && data && draft ? (
         <form
+          ref={formRef}
           className="stream-policy"
           noValidate
           onSubmit={(event) => void save(event)}
@@ -499,6 +613,10 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                       value={draft.maxBitrate}
                       onChange={(event) => {
                         const value = event.target.value;
+                        setInputBad(
+                          "maxBitrate",
+                          Boolean(event.currentTarget.validity.badInput),
+                        );
                         updateDraft((current) => ({
                           ...current,
                           maxBitrate: value,
@@ -609,18 +727,20 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                 ) : (
                   <span className="policy-count-label">All built-in</span>
                 )}
-                {screenCustomCount > 0 && (
+                {(screenCustomCount > 0 || screenHasBadInput) && (
                   <button
                     type="button"
                     className="policy-quiet-btn"
                     disabled={locked}
                     aria-label="Clear screen bitrate overrides"
-                    onClick={() =>
+                    onClick={() => {
+                      clearBadPrefix("target-");
                       updateDraft((current) => ({
                         ...current,
                         screenTargets: {},
-                      }))
-                    }
+                      }));
+                      firstScreenTargetRef.current?.focus();
+                    }}
                   >
                     Clear overrides
                   </button>
@@ -637,18 +757,21 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                 resolutions={streamResolutions}
                 frameRates={streamFrameRates}
                 values={draft.screenTargets}
+                badInputs={badInputs}
                 builtins={screenBuiltinMbps}
                 min={1}
                 max={100}
                 maxResolution={activeMaxResolution}
                 maxFps={activeMaxFps}
                 maxBitrate={activeMaxScreenBitrate}
-                onChange={(key, value) =>
+                firstInputRef={firstScreenTargetRef}
+                onChange={(key, value, bad) => {
+                  setInputBad(`target-${key}`, bad);
                   updateDraft((current) => ({
                     ...current,
                     screenTargets: { ...current.screenTargets, [key]: value },
-                  }))
-                }
+                  }));
+                }}
               />
             </fieldset>
           </section>
@@ -674,18 +797,20 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                 ) : (
                   <span className="policy-count-label">All built-in</span>
                 )}
-                {cameraCustomCount > 0 && (
+                {(cameraCustomCount > 0 || cameraHasBadInput) && (
                   <button
                     type="button"
                     className="policy-quiet-btn"
                     disabled={locked}
                     aria-label="Clear camera bitrate overrides"
-                    onClick={() =>
+                    onClick={() => {
+                      clearBadPrefix("camera-target-");
                       updateDraft((current) => ({
                         ...current,
                         cameraTargets: {},
-                      }))
-                    }
+                      }));
+                      firstCameraTargetRef.current?.focus();
+                    }}
                   >
                     Clear overrides
                   </button>
@@ -727,6 +852,10 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                       value={draft.maxCameraBitrate}
                       onChange={(event) => {
                         const value = event.target.value;
+                        setInputBad(
+                          "maxCameraBitrate",
+                          Boolean(event.currentTarget.validity.badInput),
+                        );
                         updateDraft((current) => ({
                           ...current,
                           maxCameraBitrate: value,
@@ -763,7 +892,7 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                       : activeMaxCameraInput !== null
                         ? `Camera publishers are capped at ${activeMaxCameraInput} Mbps.`
                         : activeMaxScreenBitrate !== null
-                          ? `Inherits the ${activeMaxScreenBitrate} Mbps per-stream limit (up to 8 Mbps camera max).`
+                          ? `Inherits the ${activeMaxScreenBitrate} Mbps per-stream limit.`
                           : "Leave blank to follow the per-stream bitrate limit."}
                   </p>
                 )}
@@ -774,18 +903,21 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                 resolutions={cameraResolutions}
                 frameRates={cameraFrameRates}
                 values={draft.cameraTargets}
+                badInputs={badInputs}
                 builtins={cameraBuiltinMbps}
                 min={0.5}
                 max={8}
                 maxResolution={activeMaxResolution}
                 maxFps={activeMaxFps}
                 maxBitrate={activeEffectiveCameraCap}
-                onChange={(key, value) =>
+                firstInputRef={firstCameraTargetRef}
+                onChange={(key, value, bad) => {
+                  setInputBad(`camera-target-${key}`, bad);
                   updateDraft((current) => ({
                     ...current,
                     cameraTargets: { ...current.cameraTargets, [key]: value },
-                  }))
-                }
+                  }));
+                }}
               />
             </fieldset>
           </section>
@@ -818,16 +950,24 @@ export function AdminStreamPolicy({ onExpired }: { onExpired: () => void }) {
                   type="button"
                   disabled={locked}
                   onClick={() => {
+                    clearBadDomInputs(formRef.current);
                     setDraft(draftFromPolicy(policy));
+                    setBadInputs({});
                     setError("");
                     setCanReloadError(false);
                     setSaved(false);
+                    saveButtonRef.current?.focus();
                   }}
                 >
                   Discard changes
                 </button>
               )}
-              <button type="submit" className="admin-primary" disabled={locked}>
+              <button
+                ref={saveButtonRef}
+                type="submit"
+                className="admin-primary"
+                disabled={locked}
+              >
                 {busy ? "Saving…" : "Save stream policy"}
               </button>
             </div>
@@ -847,25 +987,29 @@ function BitrateTargets({
   resolutions,
   frameRates,
   values,
+  badInputs,
   builtins,
   min,
   max,
   maxResolution,
   maxFps,
   maxBitrate,
+  firstInputRef,
   onChange,
 }: {
   prefix: "target" | "camera-target";
   resolutions: readonly number[];
   frameRates: readonly number[];
   values: TargetMap;
+  badInputs: Record<string, boolean>;
   builtins: Record<number, Record<number, number>>;
   min: number;
   max: number;
   maxResolution: number | null;
   maxFps: number | null;
   maxBitrate: number | null;
-  onChange: (key: string, value: string) => void;
+  firstInputRef: RefObject<HTMLInputElement | null>;
+  onChange: (key: string, value: string, badInput: boolean) => void;
 }) {
   const camera = prefix === "camera-target";
   let hasDimmedOrCapped = false;
@@ -931,12 +1075,16 @@ function BitrateTargets({
                       <small>{resolutionDimensions[resolution]}</small>
                     </span>
                   </th>
-                  {frameRates.map((fps) => {
+                  {frameRates.map((fps, fpsIndex) => {
                     const key = cellKey(resolution, fps);
+                    const fieldName = `${prefix}-${resolution}-${fps}`;
                     const value = values[key] ?? "";
+                    const isBad = Boolean(badInputs[fieldName]);
                     const isCustom = value.trim() !== "";
-                    const invalid = isOutOfRange(value, min, max);
-                    const parsed = validBitrateMbps(value, min, max);
+                    const invalid = isBad || isOutOfRange(value, min, max);
+                    const parsed = isBad
+                      ? null
+                      : validBitrateMbps(value, min, max);
                     const aboveGeometry =
                       aboveRes || (maxFps !== null && fps > maxFps);
                     const capped =
@@ -971,10 +1119,15 @@ function BitrateTargets({
                       <td key={fps}>
                         <div className={cellClasses} title={title}>
                           <input
+                            ref={
+                              resolution === resolutions[0] && fpsIndex === 0
+                                ? firstInputRef
+                                : undefined
+                            }
                             aria-label={`${camera ? "Camera " : ""}${resolutionLabel(resolution)} at ${fps} FPS, Mbps`}
                             aria-invalid={invalid || undefined}
                             aria-description={title}
-                            name={`${prefix}-${resolution}-${fps}`}
+                            name={fieldName}
                             type="number"
                             inputMode="decimal"
                             min={String(min)}
@@ -985,7 +1138,11 @@ function BitrateTargets({
                             }
                             value={value}
                             onChange={(event) =>
-                              onChange(key, event.target.value)
+                              onChange(
+                                key,
+                                event.target.value,
+                                Boolean(event.currentTarget.validity.badInput),
+                              )
                             }
                           />
                           {capped && !invalid && maxBitrate !== null ? (

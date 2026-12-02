@@ -6,6 +6,9 @@ home folder's Applications directory (`~/Applications`). Setup installs for
 your user without administrator credentials. To migrate from a previous disk
 image, quit PodeTelar, eject the image, and run Setup. For older releases that
 only provide a DMG, drag PodeTelar to Applications before ejecting the image.
+If you already have PodeTelar in the shared `/Applications` folder, you can keep
+using its in-app updater. To switch to the per-user installation, quit PodeTelar
+and move the old app bundle to Trash before running Setup.
 macOS may show a Gatekeeper prompt for unsigned previews. See
 [Apple's Gatekeeper guidance](https://support.apple.com/en-us/102445).
 

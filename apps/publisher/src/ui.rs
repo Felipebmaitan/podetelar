@@ -2613,6 +2613,15 @@ impl PublisherUi {
         } else {
             theme::activate(effective);
         }
+        #[cfg(target_os = "macos")]
+        if ctx.input(|input| input.viewport().fullscreen != Some(true)) {
+            // The native window buttons do not scale with egui's zoom.
+            egui::Panel::top("macos-titlebar")
+                .exact_size(32.0 / ctx.zoom_factor())
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(palette().canvas))
+                .show(root, |_| {});
+        }
         self.render_contents(root, frame);
         skin::paint_keyboard_focus(root.ctx());
     }

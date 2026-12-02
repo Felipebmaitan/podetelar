@@ -376,15 +376,21 @@ fn run() -> Result<()> {
             } else {
                 None
             };
+            let viewport = eframe::egui::ViewportBuilder::default()
+                .with_icon(eframe::egui::IconData {
+                    rgba: include_bytes!("../../../assets/windows/podetelar-64.rgba").to_vec(),
+                    width: 64,
+                    height: 64,
+                })
+                .with_inner_size([1280.0, 720.0])
+                .with_min_inner_size([960.0, 540.0]);
+            #[cfg(target_os = "macos")]
+            let viewport = viewport
+                .with_fullsize_content_view(true)
+                .with_titlebar_shown(false)
+                .with_title_shown(false);
             let options = eframe::NativeOptions {
-                viewport: eframe::egui::ViewportBuilder::default()
-                    .with_icon(eframe::egui::IconData {
-                        rgba: include_bytes!("../../../assets/windows/podetelar-64.rgba").to_vec(),
-                        width: 64,
-                        height: 64,
-                    })
-                    .with_inner_size([1280.0, 720.0])
-                    .with_min_inner_size([960.0, 540.0]),
+                viewport,
                 #[cfg(target_os = "macos")]
                 event_loop_builder: Some(Box::new(|builder| {
                     use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};

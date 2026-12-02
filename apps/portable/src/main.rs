@@ -5,16 +5,35 @@ use std::path::PathBuf;
 
 fn run() -> Result<i32> {
     ensure!(cfg!(windows), "The portable publisher requires Windows.");
+    let executable = std::env::current_exe()?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "--stage-install") {
+        ensure!(
+            args.len() == 2,
+            "Usage: PodeTelar.exe --stage-install <absolute staging directory>"
+        );
+        Bundle::read(&executable)?.stage_installed(&PathBuf::from(&args[1]))?;
+        return Ok(0);
+    }
     #[cfg(windows)]
     podetelar_portable::browser_links::cleanup_legacy()?;
-    let bundle = Bundle::read(&std::env::current_exe()?)?;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    let installed = podetelar_portable::installed_runtime(&executable)?;
+    #[cfg(not(windows))]
+    let installed: Option<PathBuf> = None;
+    let bundle = installed
+        .is_none()
+        .then(|| Bundle::read(&executable))
+        .transpose()?;
     if args.first().is_some_and(|arg| arg == "--extract") {
         ensure!(
             args.len() == 2,
             "Usage: PodeTelar.exe --extract <new absolute folder>"
         );
-        bundle.extract_new(&PathBuf::from(&args[1]))?;
+        bundle
+            .context("Use the standalone portable executable for extraction.")?
+            .extract_new(&PathBuf::from(&args[1]))?;
         return Ok(0);
     }
     #[cfg(windows)]
@@ -23,8 +42,9 @@ fn run() -> Result<i32> {
         .is_some_and(|arg| arg == "--enable-browser-links" || arg == "--disable-browser-links")
     {
         ensure!(args.len() == 1, "Invalid browser-link settings request.");
+        let bundle = bundle.context("Setup manages browser links for installed builds.")?;
         if args[0] == "--enable-browser-links" {
-            podetelar_portable::browser_links::enable(&std::env::current_exe()?, &bundle.id)?;
+            podetelar_portable::browser_links::enable(&executable, &bundle.id)?;
         } else {
             podetelar_portable::browser_links::disable()?;
         }
@@ -36,13 +56,15 @@ fn run() -> Result<i32> {
             "Invalid browser invitation."
         );
     }
-    let base =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Local AppData is unavailable.")?)
-            .join("PodeTelarPortable");
-    let directory = bundle.prepare(&base)?;
-    // The verified runtime directory owns what launch needs. Do not retain the
-    // complete compressed payload throughout the supervised child's lifetime.
-    drop(bundle);
+    let directory = if let Some(bundle) = bundle {
+        let base = PathBuf::from(
+            std::env::var_os("LOCALAPPDATA").context("Local AppData is unavailable.")?,
+        )
+        .join("PodeTelarPortable");
+        bundle.prepare(&base)?
+    } else {
+        installed.context("Missing installed runtime.")?
+    };
     if args.first().is_some_and(|arg| arg == "--licenses") {
         ensure!(args.len() == 1, "Usage: PodeTelar.exe --licenses");
         #[cfg(windows)]

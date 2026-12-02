@@ -72,6 +72,8 @@ export function installerRelease(
         signed: false,
         updateFeed: feed,
         updateChannel: "preview",
+        runtimeLayout: "staged",
+        // Retain the existing provenance field name for manifest consumers.
         embeddedPortable: { ...portable, publiclyDistributed: false },
         assets,
       },

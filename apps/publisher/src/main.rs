@@ -376,24 +376,16 @@ fn run() -> Result<()> {
             } else {
                 None
             };
-            let titlebar_height = if cfg!(target_os = "macos") {
-                ui::MACOS_TITLEBAR_HEIGHT
-            } else {
-                0.0
-            };
             let viewport = eframe::egui::ViewportBuilder::default()
                 .with_icon(eframe::egui::IconData {
                     rgba: include_bytes!("../../../assets/windows/podetelar-64.rgba").to_vec(),
                     width: 64,
                     height: 64,
                 })
-                .with_inner_size([1280.0, 720.0 + titlebar_height])
-                .with_min_inner_size([960.0, 540.0 + titlebar_height]);
+                .with_inner_size([1280.0, 720.0])
+                .with_min_inner_size([960.0, 540.0]);
             #[cfg(target_os = "macos")]
-            let viewport = viewport
-                .with_fullsize_content_view(true)
-                .with_titlebar_shown(false)
-                .with_title_shown(false);
+            let viewport = viewport.with_title_shown(false);
             let options = eframe::NativeOptions {
                 viewport,
                 #[cfg(target_os = "macos")]
@@ -413,7 +405,7 @@ fn run() -> Result<()> {
                     ui::configure_theme(&context.egui_ctx);
                     let app = ui::PublisherUi::with_browser_link(browser_link);
                     #[cfg(target_os = "macos")]
-                    let app = app.with_macos_titlebar();
+                    let app = app.with_macos_titlebar(context);
                     Ok(Box::new(app))
                 }),
             )

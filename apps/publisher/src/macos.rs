@@ -1,4 +1,5 @@
 //! ScreenCaptureKit helper ownership and bounded raw-media transport (MIT).
+mod titlebar;
 use crate::sources::{Source, SourceInfo, Target};
 use anyhow::{Context, Result, ensure};
 use gstreamer::{self as gst, prelude::*};
@@ -10,6 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
     thread::JoinHandle,
 };
+pub(crate) use titlebar::Titlebar;
 
 pub fn request_capture_permission() {
     #[link(name = "CoreGraphics", kind = "framework")]

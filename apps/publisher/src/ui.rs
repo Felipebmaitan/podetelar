@@ -263,7 +263,7 @@ impl PublisherUi {
         self.show_invitation = false;
         self.browser_invitation_open = true;
         self.set_fullscreen(ctx, None);
-        if self.controller.snapshot().connection == "connecting" {
+        if self.controller.snapshot().joining() {
             self.controller.send(Command::Leave);
         }
         if let Some(load) = &mut self.link_result {
@@ -430,7 +430,7 @@ impl PublisherUi {
                 self.appearance.portuguese = Some(pt);
                 self.save_appearance();
             }
-            if state.connection == "connecting" {
+            if state.joining() {
                 if ui.button(tr("Cancel join")).clicked() {
                     self.following.manual_leave(&self.following_client.state());
                     self.controller.send(Command::Leave);
@@ -4391,6 +4391,29 @@ mod tests {
         app.open_activation(&link, &ctx);
         assert!(app.pending_link.is_some());
         assert!(app.link_result.is_some());
+    }
+
+    #[test]
+    fn a_new_invitation_cancels_a_join_still_queued_during_startup() {
+        let mut app = app();
+        let (controller, mut command) = Controller::recording_for_test(Snapshot::default());
+        app.controller = controller;
+        app.join();
+        assert!(matches!(command(), Some(Command::Join { .. })));
+        assert_eq!(app.controller.snapshot().connection, "disconnected");
+
+        app.link_result = Some(crate::browser_links::Load::with_request(
+            std::future::pending(),
+        ));
+        app.open_activation(
+            &format!(
+                "podetelar://join?server=https%3A%2F%2Fother.test#handoff={}",
+                "t".repeat(43)
+            ),
+            &egui::Context::default(),
+        );
+        assert!(matches!(command(), Some(Command::Leave)));
+        assert!(app.pending_link.is_some());
     }
 
     fn finish_link(app: &mut PublisherUi, invitation: &str) {

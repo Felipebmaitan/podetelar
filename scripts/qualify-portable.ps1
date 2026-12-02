@@ -98,6 +98,13 @@ try {
     [IO.File]::WriteAllText($marker, 'retain local changes')
     [void](Finish-Portable (Start-Portable '--probe'))
     if ((Get-Content -LiteralPath $marker -Raw) -ne 'retain local changes') { throw 'A completed cache was overwritten.' }
+    $nestedJunction = Join-Path $runtime 'notices/redirected'
+    New-Item -ItemType Junction -Path $nestedJunction -Target $working | Out-Null
+    try {
+        [void](Finish-Portable (Start-Portable '--probe') $false)
+    } finally {
+        [IO.Directory]::Delete($nestedJunction)
+    }
     $extracted = Join-Path $qualificationRoot 'Explicit extraction'
     [void](Finish-Portable (Start-Portable "--extract `"$extracted`""))
     if (-not (Test-Path -LiteralPath (Join-Path $extracted 'notices/sources/README.md'))) { throw 'Explicit extraction omitted sources.' }

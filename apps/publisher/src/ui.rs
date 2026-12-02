@@ -2795,7 +2795,8 @@ impl PublisherUi {
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(root, |ui| self.room_header(ui, &state));
-        if !state.error.is_empty()
+        if state.screen_recording_warning
+            || !state.error.is_empty()
             || !self.settings_error.is_empty()
             || !state.policy_notice.is_empty()
             || state.busy
@@ -2809,6 +2810,9 @@ impl PublisherUi {
                         .inner_margin(egui::Margin::symmetric(16, 8)),
                 )
                 .show(root, |ui| {
+                    if state.screen_recording_warning {
+                        ui.colored_label(palette().error, tr("Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording."));
+                    }
                     if !state.error.is_empty() {
                         ui.colored_label(palette().error, tr(&state.error));
                     }

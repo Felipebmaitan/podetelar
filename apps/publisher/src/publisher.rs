@@ -188,6 +188,7 @@ pub struct Snapshot {
     pub camera_mode: Option<Mode>,
     pub camera_feed: Option<Arc<crate::encoding::CameraFeed>>,
     pub sources: Vec<SourceInfo>,
+    pub screen_recording_warning: bool,
     pub cameras: Vec<camera::Info>,
     pub refreshing_cameras: bool,
     pub cameras_ready: bool,
@@ -224,6 +225,7 @@ impl Default for Snapshot {
             camera_mode: None,
             camera_feed: None,
             sources: Vec::new(),
+            screen_recording_warning: false,
             cameras: Vec::new(),
             refreshing_cameras: false,
             cameras_ready: false,
@@ -1578,24 +1580,36 @@ async fn worker(
         });
     };
     let encoders = crate::encoding::encoders();
-    let applications = audio::applications();
+    let applications =
+        (!cfg!(target_os = "macos") || !sources.is_empty()).then(audio::applications);
     update(&snapshot, |state| {
         state.sources = sources.iter().map(|source| source.info.clone()).collect();
         state.encoders = encoders;
         match applications {
-            Ok(applications) => state.applications = applications,
-            Err(_) => {
+            Some(Ok(applications)) => state.applications = applications,
+            Some(Err(_)) => {
                 state.error =
                     "Audio application discovery is unavailable. Video remains available.".into()
             }
+            None => {}
         }
     });
     #[cfg(target_os = "macos")]
-    if sources.is_empty() {
-        update(&snapshot, |state| {
-            state.error = "Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording, then refresh sources.".into()
-        });
-    }
+    let discover_sources = |recovering| {
+        tokio::task::spawn_blocking(move || {
+            let sources = sources::enumerate();
+            let applications = (recovering && !sources.is_empty())
+                .then(|| audio::applications().ok())
+                .flatten();
+            (sources, applications)
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let mut source_discovery = sources.is_empty().then(|| discover_sources(true));
+    #[cfg(target_os = "macos")]
+    update(&snapshot, |state| {
+        state.screen_recording_warning = sources.is_empty();
+    });
     let mut session: Option<Session> = None;
     let mut streams = Streams::default();
     let mut playback = crate::playback::Playback::new();
@@ -1609,6 +1623,25 @@ async fn worker(
             _ = shutdown.wake.notified() => QueuedCommand { command: Command::Shutdown, capture: None, join: None },
             command = commands.recv() => command.unwrap_or(QueuedCommand { command: Command::Shutdown, capture: None, join: None }),
             _ = tick.tick() => {
+                #[cfg(target_os = "macos")]
+                {
+                    if source_discovery.as_ref().is_some_and(JoinHandle::is_finished)
+                        && let Some(job) = source_discovery.take()
+                        && let Ok((discovered, applications)) = job.await
+                    {
+                        sources = discovered;
+                        update(&snapshot, |state| {
+                            if let Some(applications) = applications {
+                                state.applications = applications;
+                            }
+                            state.screen_recording_warning = sources.is_empty();
+                            state.sources = sources.iter().map(|source| source.info.clone()).collect();
+                        });
+                    } else if sources.is_empty() && source_discovery.is_none() {
+                        // A fresh helper sees permission changes while the GUI stays open.
+                        source_discovery = Some(discover_sources(true));
+                    }
+                }
                 if camera_discovery.as_ref().is_some_and(JoinHandle::is_finished)
                     && let Some(job) = camera_discovery.take()
                 {
@@ -1664,10 +1697,17 @@ async fn worker(
         };
         let command = queued.command;
         if matches!(command, Command::RefreshSources) {
-            sources = sources::enumerate();
-            update(&snapshot, |state| {
-                state.sources = sources.iter().map(|source| source.info.clone()).collect()
-            });
+            #[cfg(target_os = "macos")]
+            if source_discovery.is_none() {
+                source_discovery = Some(discover_sources(sources.is_empty()));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                sources = sources::enumerate();
+                update(&snapshot, |state| {
+                    state.sources = sources.iter().map(|source| source.info.clone()).collect()
+                });
+            }
             continue;
         }
         if let Command::RefreshCameras { preview_release } = command {

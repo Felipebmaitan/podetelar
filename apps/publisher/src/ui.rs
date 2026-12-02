@@ -168,6 +168,8 @@ struct SharingDock {
 }
 
 pub struct PublisherUi {
+    #[cfg(target_os = "macos")]
+    macos_titlebar: Option<crate::macos::Titlebar>,
     following_client: crate::following::Client,
     following: crate::following::Follow,
     following_key: Option<String>,
@@ -282,6 +284,12 @@ impl PublisherUi {
         app
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_macos_titlebar(mut self, context: &eframe::CreationContext<'_>) -> Self {
+        self.macos_titlebar = crate::macos::Titlebar::new(context);
+        self
+    }
+
     fn with_account_client(
         browser_link: Option<String>,
         account_client: crate::account::Client,
@@ -299,6 +307,8 @@ impl PublisherUi {
         });
         let link_result = link.map(crate::browser_links::Load::start);
         Self {
+            #[cfg(target_os = "macos")]
+            macos_titlebar: None,
             following_client: crate::following::Client::new(),
             following: Default::default(),
             following_key: None,
@@ -2613,6 +2623,10 @@ impl PublisherUi {
         } else {
             theme::activate(effective);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(titlebar) = &self.macos_titlebar {
+            titlebar.update(palette().canvas);
+        }
         self.render_contents(root, frame);
         skin::paint_keyboard_focus(root.ctx());
     }
@@ -4798,6 +4812,8 @@ mod tests {
     fn app() -> PublisherUi {
         gstreamer::init().expect("Test media runtime");
         PublisherUi {
+            #[cfg(target_os = "macos")]
+            macos_titlebar: None,
             following_client: crate::following::Client::disabled(),
             following: Default::default(),
             following_key: None,

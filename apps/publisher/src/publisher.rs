@@ -1558,6 +1558,34 @@ impl Streams {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn recover_screen_sources(snapshot: Arc<Mutex<Snapshot>>, shutdown: Arc<Shutdown>) {
+    // Each retry launches a fresh ScreenCaptureKit helper. Run independently
+    // of the room worker so joining or reconnecting cannot delay recovery.
+    while !shutdown.requested.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if shutdown.requested.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(sources) = tokio::task::spawn_blocking(sources::enumerate).await else {
+            return;
+        };
+        if sources.is_empty() {
+            continue;
+        }
+        update(&snapshot, |state| {
+            state.sources = sources.into_iter().map(|source| source.info).collect();
+            state.screen_recording_warning = false;
+        });
+        if !shutdown.requested.load(Ordering::Acquire)
+            && let Ok(Ok(applications)) = tokio::task::spawn_blocking(audio::applications).await
+        {
+            update(&snapshot, |state| state.applications = applications);
+        }
+        return;
+    }
+}
+
 async fn worker(
     mut commands: mpsc::Receiver<QueuedCommand>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -1569,7 +1597,7 @@ async fn worker(
     // encoder sessions. Camera discovery runs when sharing or refreshing cameras.
     #[cfg(windows)]
     let _ = gstreamer::Plugin::load_by_name("mediafoundation");
-    let mut sources = sources::enumerate();
+    let sources = sources::enumerate();
     let mut cameras: Vec<camera::Device> = Vec::new();
     let mut camera_discovery: Option<JoinHandle<Vec<camera::Device>>> = None;
     let publish_cameras = |cameras: &[camera::Device]| {
@@ -1595,23 +1623,10 @@ async fn worker(
         }
     });
     #[cfg(target_os = "macos")]
-    let discover_sources = |recovering| {
-        tokio::task::spawn_blocking(move || {
-            let sources = sources::enumerate();
-            let applications = (recovering && !sources.is_empty())
-                .then(|| audio::applications().ok())
-                .flatten();
-            (sources, applications)
-        })
-    };
-    #[cfg(target_os = "macos")]
-    let mut recording_warning = sources.is_empty();
-    #[cfg(target_os = "macos")]
-    let mut source_discovery = recording_warning.then(|| discover_sources(true));
-    #[cfg(target_os = "macos")]
-    update(&snapshot, |state| {
-        state.screen_recording_warning = recording_warning;
-    });
+    if sources.is_empty() {
+        update(&snapshot, |state| state.screen_recording_warning = true);
+        tokio::spawn(recover_screen_sources(snapshot.clone(), shutdown.clone()));
+    }
     let mut session: Option<Session> = None;
     let mut streams = Streams::default();
     let mut playback = crate::playback::Playback::new();
@@ -1625,26 +1640,6 @@ async fn worker(
             _ = shutdown.wake.notified() => QueuedCommand { command: Command::Shutdown, capture: None, join: None },
             command = commands.recv() => command.unwrap_or(QueuedCommand { command: Command::Shutdown, capture: None, join: None }),
             _ = tick.tick() => {
-                #[cfg(target_os = "macos")]
-                {
-                    if source_discovery.as_ref().is_some_and(JoinHandle::is_finished)
-                        && let Some(job) = source_discovery.take()
-                        && let Ok((discovered, applications)) = job.await
-                    {
-                        sources = discovered;
-                        recording_warning &= sources.is_empty();
-                        update(&snapshot, |state| {
-                            if let Some(applications) = applications {
-                                state.applications = applications;
-                            }
-                            state.screen_recording_warning = recording_warning;
-                            state.sources = sources.iter().map(|source| source.info.clone()).collect();
-                        });
-                    } else if recording_warning && source_discovery.is_none() {
-                        // A fresh helper sees permission changes while the GUI stays open.
-                        source_discovery = Some(discover_sources(true));
-                    }
-                }
                 if camera_discovery.as_ref().is_some_and(JoinHandle::is_finished)
                     && let Some(job) = camera_discovery.take()
                 {
@@ -1700,15 +1695,14 @@ async fn worker(
         };
         let command = queued.command;
         if matches!(command, Command::RefreshSources) {
-            #[cfg(target_os = "macos")]
-            if source_discovery.is_none() {
-                source_discovery = Some(discover_sources(recording_warning));
-            }
-            #[cfg(not(target_os = "macos"))]
+            // Recovery already refreshes the catalog while this warning is shown.
+            if !snapshot
+                .lock()
+                .is_ok_and(|state| state.screen_recording_warning)
             {
-                sources = sources::enumerate();
+                let sources = sources::enumerate();
                 update(&snapshot, |state| {
-                    state.sources = sources.iter().map(|source| source.info.clone()).collect()
+                    state.sources = sources.into_iter().map(|source| source.info).collect()
                 });
             }
             continue;
@@ -1994,7 +1988,7 @@ async fn worker(
                     });
                 }
                 Command::RefreshSources => {
-                    sources = sources::enumerate();
+                    let sources = sources::enumerate();
                     update(&snapshot, |state| {
                         state.sources = sources.iter().map(|source| source.info.clone()).collect();
                         state.encoders = crate::encoding::encoders();

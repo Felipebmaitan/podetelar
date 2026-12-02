@@ -1605,10 +1605,12 @@ async fn worker(
         })
     };
     #[cfg(target_os = "macos")]
-    let mut source_discovery = sources.is_empty().then(|| discover_sources(true));
+    let mut recording_warning = sources.is_empty();
+    #[cfg(target_os = "macos")]
+    let mut source_discovery = recording_warning.then(|| discover_sources(true));
     #[cfg(target_os = "macos")]
     update(&snapshot, |state| {
-        state.screen_recording_warning = sources.is_empty();
+        state.screen_recording_warning = recording_warning;
     });
     let mut session: Option<Session> = None;
     let mut streams = Streams::default();
@@ -1630,14 +1632,15 @@ async fn worker(
                         && let Ok((discovered, applications)) = job.await
                     {
                         sources = discovered;
+                        recording_warning &= sources.is_empty();
                         update(&snapshot, |state| {
                             if let Some(applications) = applications {
                                 state.applications = applications;
                             }
-                            state.screen_recording_warning = sources.is_empty();
+                            state.screen_recording_warning = recording_warning;
                             state.sources = sources.iter().map(|source| source.info.clone()).collect();
                         });
-                    } else if sources.is_empty() && source_discovery.is_none() {
+                    } else if recording_warning && source_discovery.is_none() {
                         // A fresh helper sees permission changes while the GUI stays open.
                         source_discovery = Some(discover_sources(true));
                     }
@@ -1699,7 +1702,7 @@ async fn worker(
         if matches!(command, Command::RefreshSources) {
             #[cfg(target_os = "macos")]
             if source_discovery.is_none() {
-                source_discovery = Some(discover_sources(sources.is_empty()));
+                source_discovery = Some(discover_sources(recording_warning));
             }
             #[cfg(not(target_os = "macos"))]
             {

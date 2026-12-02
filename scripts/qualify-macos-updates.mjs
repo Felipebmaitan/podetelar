@@ -111,7 +111,7 @@ const installedApp = join(homedir(), "Applications", `${title}.app`);
 const installed = join(installedApp, "Contents/MacOS");
 const manifest = join(installedApp, "Contents/Resources/sq.version");
 const events = join(output, "events.txt");
-function install(directory) {
+function makeInstaller(directory) {
   const unpacked = join(directory, "payload");
   mkdirSync(unpacked);
   const portable = readdirSync(directory).find((name) =>
@@ -121,6 +121,9 @@ function install(directory) {
   run("ditto", ["-xk", join(directory, portable), unpacked]);
   const pkg = join(directory, "Setup.pkg");
   buildMacosInstaller(join(unpacked, `${title}.app`), pkg);
+  return pkg;
+}
+function install(pkg) {
   run("installer", [
     "-allowUntrusted",
     "-pkg",
@@ -151,7 +154,8 @@ async function launch(mode) {
 const cacheRoot = join(homedir(), "Library/Caches/velopack", id);
 assert.ok(!existsSync(installedApp), "Fixture app path already exists.");
 try {
-  install(old);
+  const oldSetup = makeInstaller(old);
+  install(oldSetup);
   assert.match(readFileSync(manifest, "utf8"), /0\.1\.0-preview\.1/);
   await launch("later");
   assert.match(readFileSync(manifest, "utf8"), /0\.1\.0-preview\.1/);
@@ -185,9 +189,11 @@ try {
   assert.match(readFileSync(events, "utf8"), /restart\nupdated/);
   const obsolete = join(installedApp, "Contents/Resources/obsolete");
   writeFileSync(obsolete, "This file should be removed by a full upgrade.");
-  install(manual);
+  install(makeInstaller(manual));
   assert.match(readFileSync(manifest, "utf8"), /0\.1\.0-preview\.3/);
   assert.ok(!existsSync(obsolete), "Setup left an obsolete file in the app.");
+  install(oldSetup);
+  assert.match(readFileSync(manifest, "utf8"), /0\.1\.0-preview\.3/);
 } finally {
   rmSync(installedApp, { recursive: true, force: true });
   rmSync(cacheRoot, { recursive: true, force: true });

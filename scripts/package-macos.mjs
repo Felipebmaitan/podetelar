@@ -128,10 +128,7 @@ plist = plist
     /(<key>CFBundleShortVersionString<\/key><string>)[^<]+/,
     `$1${version}`,
   )
-  .replace(
-    /(<key>CFBundleVersion<\/key><string>)[^<]+/,
-    `$1${version}.${build}`,
-  );
+  .replace(/(<key>CFBundleVersion<\/key><string>)[^<]+/, `$1${build}`);
 writeFileSync(join(contents, "Info.plist"), plist);
 const dependencies = (path) =>
   output("otool", ["-arch", "arm64", "-L", path])

@@ -29,7 +29,8 @@ routes `podetelar://` invitations through the app host and the authenticated
 local activation bridge. Screen sharing and screen subscriptions use explicit
 controls. Live cameras are subscribed automatically when the hardware and watching
 allowance permit. Grant Screen & System Audio Recording permission
-to PodeTelar when macOS requests it, then refresh sources. Capture never opens a
+to PodeTelar when macOS requests it. The publisher retries source discovery
+automatically while the recording warning is visible. Capture never opens a
 microphone. Desktop audio excludes PodeTelar and Discord; application/window audio
 uses ScreenCaptureKit filters. Exclusion, actual output and physical A/V timing
 require separate measurements.

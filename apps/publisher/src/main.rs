@@ -103,9 +103,11 @@ fn run() -> Result<()> {
         diagnostics::enable();
     }
     let action = std::env::args().nth(1);
-    // Windows GUI launches initialize media on the room worker. Command-line
+    // Windows and macOS GUI launches initialize media on the room worker. Command-line
     // tools still need the runtime before running their first media operation.
-    if !cfg!(windows) || !matches!(action.as_deref(), None | Some("--browser-link")) {
+    if !cfg!(any(windows, target_os = "macos"))
+        || !matches!(action.as_deref(), None | Some("--browser-link"))
+    {
         gstreamer::init()
             .context("GStreamer could not initialize. Check the native runtime installation.")?;
     }
@@ -376,15 +378,18 @@ fn run() -> Result<()> {
             } else {
                 None
             };
+            let viewport = eframe::egui::ViewportBuilder::default()
+                .with_icon(eframe::egui::IconData {
+                    rgba: include_bytes!("../../../assets/windows/podetelar-64.rgba").to_vec(),
+                    width: 64,
+                    height: 64,
+                })
+                .with_inner_size([1280.0, 720.0])
+                .with_min_inner_size([960.0, 540.0]);
+            #[cfg(target_os = "macos")]
+            let viewport = viewport.with_title_shown(false);
             let options = eframe::NativeOptions {
-                viewport: eframe::egui::ViewportBuilder::default()
-                    .with_icon(eframe::egui::IconData {
-                        rgba: include_bytes!("../../../assets/windows/podetelar-64.rgba").to_vec(),
-                        width: 64,
-                        height: 64,
-                    })
-                    .with_inner_size([1280.0, 720.0])
-                    .with_min_inner_size([960.0, 540.0]),
+                viewport,
                 #[cfg(target_os = "macos")]
                 event_loop_builder: Some(Box::new(|builder| {
                     use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
@@ -400,7 +405,10 @@ fn run() -> Result<()> {
                     #[cfg(target_os = "macos")]
                     macos::request_capture_permission();
                     ui::configure_theme(&context.egui_ctx);
-                    Ok(Box::new(ui::PublisherUi::with_browser_link(browser_link)))
+                    let app = ui::PublisherUi::with_browser_link(browser_link);
+                    #[cfg(target_os = "macos")]
+                    let app = app.with_macos_titlebar(context);
+                    Ok(Box::new(app))
                 }),
             )
             .map_err(|_| anyhow::anyhow!("Could not open the publisher window."))?;

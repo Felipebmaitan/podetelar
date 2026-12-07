@@ -85,8 +85,8 @@ See [quality behavior](quality.md) and [bitrate guidance](bitrate-guidance.md).
 
 Audio follows the source: a selected window's process tree or the approved desktop
 application mix. Discord and native playback are excluded, and the microphone is
-never acquired. See [automatic source audio](audio.md). Monitor capture uses DXGI;
-windows use Windows Graphics Capture. No injection into games is implemented.
+never acquired. See [automatic source audio](audio.md). Monitor and window sharing
+use Windows Graphics Capture.
 
 Rooms rank available codecs AV1 → HEVC → H.264 within the sender's preference
 and every connected member's explicitly advertised hardware decoders. The server
@@ -110,10 +110,16 @@ AMD factories in the runtime does not establish AMD hardware qualification.
 ```powershell
 npm run native:qualify
 npm run native:qualify -- monitor
-npm run native:qualify -- monitor-wgc
+npm run native:qualify -- monitor-dxgi
 ```
 
-The first command encodes a GPU-generated pattern; the other commands capture the local monitor through each backend. They discard all buffers locally, upload nothing and write no video/images. Each detected encoder must produce 120 frames and release its pipeline. `npm run native:run -- --sources` explicitly lists window titles/source IDs; do not paste that output into public logs. Pass a chosen source ID to `native:qualify` to check a window.
+The first command encodes a GPU-generated pattern. `monitor` captures the local
+monitor using the same backend as sharing. `monitor-dxgi` requests DXGI for
+comparison. These commands discard all buffers locally, upload nothing and write
+no video or images. Each detected encoder must produce three seconds of frames
+at the requested frame rate and release its pipeline.
+`npm run native:run -- --sources` explicitly lists window titles and source IDs.
+Pass a chosen source ID to `native:qualify` to check that source.
 
 `npm run native:run -- --cameras` lists camera names and local device IDs.
 Set `PODETELAR_TEST_CAMERA` to the exact name of a camera with a 720p-compatible

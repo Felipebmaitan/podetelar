@@ -358,11 +358,12 @@ fn capture_frames(
         Target::Pattern => gst::ElementFactory::make("d3d11testsrc")
             .property("is-live", true)
             .build()?,
-        Target::Monitor(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+        Target::MonitorDxgi(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+            .property_from_str("capture-api", "dxgi")
             .property("monitor-handle", handle)
             .property("show-cursor", false)
             .build()?,
-        Target::MonitorWgc(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+        Target::Monitor(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
             .property_from_str("capture-api", "wgc")
             .property("monitor-handle", handle)
             .property("show-cursor", false)

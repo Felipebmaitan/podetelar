@@ -429,9 +429,9 @@ impl Meter {
 /// Source selection owns audio policy; callers cannot accidentally capture another app.
 pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
     match source.target {
-        crate::sources::Target::Monitor(_) | crate::sources::Target::MonitorWgc(_) => {
-            Ok(Choice::Desktop)
-        }
+        crate::sources::Target::Monitor(_) => Ok(Choice::Desktop),
+        #[cfg(not(target_os = "macos"))]
+        crate::sources::Target::MonitorDxgi(_) => Ok(Choice::Desktop),
         crate::sources::Target::Window { pid, .. } => {
             #[cfg(windows)]
             {

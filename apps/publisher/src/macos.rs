@@ -150,7 +150,7 @@ pub fn validate(source: &Source) -> bool {
                         Target::Window { handle: a, pid: x },
                         Target::Window { handle: b, pid: y },
                     ) => a == b && x == y,
-                    (Target::Monitor(a), Target::Monitor(b) | Target::MonitorWgc(b)) => a == b,
+                    (Target::Monitor(a), Target::Monitor(b)) => a == b,
                     _ => false,
                 }
         })
@@ -237,7 +237,7 @@ pub fn video(
     }
     let (kind, id) = match source.target {
         Target::Window { handle, .. } => ("window", handle),
-        Target::Monitor(id) | Target::MonitorWgc(id) => ("monitor", id),
+        Target::Monitor(id) => ("monitor", id),
         Target::Pattern => unreachable!(),
     };
     let size = width as usize * height as usize * 4;

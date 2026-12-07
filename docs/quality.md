@@ -29,7 +29,7 @@ the room's hardware codec negotiation and bitrate feedback. Camera outputs at
 
 ## Choosing a mode
 
-Resolution choices are 720p, 1080p, 1440p, 4K and Source. Each preserves source aspect ratio, rounds down to even dimensions, and never scales above its captured source. The 4K ceiling is 3840×2160, or 2160×3840 in portrait orientation. Ultrawide sources fit inside that envelope. Source means the bounded dimensions evaluated at capture start. A source resize does not silently change the active output; shrinking below its selected dimensions stops sharing with an explanation. The negotiated capture dimensions are checked before publication and during capture. Window enumeration uses visible DWM bounds instead of invisible resize margins, matching WGC capture.
+Resolution choices are 720p, 1080p, 1440p, 4K and Source. At selection time, each preserves the source aspect ratio and rounds down to even dimensions within the source size. The 4K ceiling is 3840×2160, or 2160×3840 in portrait orientation. Ultrawide sources fit inside that envelope. On Windows, subsequent monitor or window size changes fit into the existing stream resolution with black bars as needed. This keeps a share active when entering a fullscreen game that uses a different display mode. On macOS, shrinking below the selected dimensions stops sharing with an explanation. Windows window enumeration uses the visible DWM bounds.
 
 The visible FPS slider steps through 15, 24, 30, 60, 90 and 120 fps. Resolution options above the source are disabled. The selected hardware factory's NV12/D3D11 sink caps must accept the dimensions/FPS before capture starts.
 

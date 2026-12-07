@@ -280,17 +280,18 @@ fn run() -> Result<()> {
         Some("--qualify") => {
             let fixture = match std::env::args().nth(2).as_deref() {
                 None => sources::fixture(),
-                Some("monitor") => sources::enumerate()
+                Some("monitor" | "monitor-wgc") => sources::enumerate()
                     .into_iter()
                     .find(|source| matches!(source.target, sources::Target::Monitor(_)))
                     .context("No monitor is available.")?,
-                Some("monitor-wgc") => {
+                #[cfg(windows)]
+                Some("monitor-dxgi") => {
                     let mut monitor = sources::enumerate()
                         .into_iter()
                         .find(|source| matches!(source.target, sources::Target::Monitor(_)))
                         .context("No monitor is available.")?;
                     if let sources::Target::Monitor(handle) = monitor.target {
-                        monitor.target = sources::Target::MonitorWgc(handle);
+                        monitor.target = sources::Target::MonitorDxgi(handle);
                     }
                     monitor
                 }

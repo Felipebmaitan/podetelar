@@ -128,6 +128,30 @@ fn nvenc_vbv_kbits(requested_bps: u64, fps: u32) -> u32 {
     requested_bps.div_ceil(u64::from(fps) * 1000) as u32
 }
 
+#[cfg(not(target_os = "macos"))]
+fn gpu_frames(source: &Source, mode: Mode) -> String {
+    let Mode {
+        width, height, fps, ..
+    } = mode;
+    let output =
+        format!("video/x-raw(memory:D3D11Memory),format=NV12,width={width},height={height}");
+    let rate = format!("videorate drop-only=true max-rate={fps}");
+    if matches!(source.target, Target::Window { .. } | Target::Monitor(_)) {
+        // Fullscreen can change the capture dimensions while sharing. Fit each
+        // new texture into the negotiated stream before retaining it for static scenes.
+        format!(
+            "d3d11convert add-borders=true ! {output},pixel-aspect-ratio=1/1,framerate={fps}/1 ! imagefreeze is-live=true allow-replace=true ! {rate} ! {output},framerate={fps}/1"
+        )
+    } else {
+        let upload = if source.is_camera() {
+            "d3d11upload ! "
+        } else {
+            ""
+        };
+        format!("{rate} ! {upload}d3d11convert ! {output},framerate={fps}/1")
+    }
+}
+
 impl Encoding {
     pub fn rate(&self) -> RateControl {
         self.rate.clone()
@@ -201,15 +225,8 @@ impl Encoding {
             ),
         };
         // Only allowlisted factory names and bounded numeric settings enter this pipeline.
-        // WGC can stop delivering buffers while a window is unchanged. Retain the
-        // latest GPU texture and clock its output so a late viewer can request a
-        // fresh keyframe even on a static scene. ANY caps preserve D3D11 memory.
         #[cfg(not(target_os = "macos"))]
-        let cadence = if matches!(source.target, Target::Window { .. } | Target::MonitorWgc(_)) {
-            "imagefreeze is-live=true allow-replace=true ! "
-        } else {
-            ""
-        };
+        let frames = gpu_frames(source, mode);
         #[cfg(not(target_os = "macos"))]
         let camera_decode = match &source.target {
             #[cfg(windows)]
@@ -224,12 +241,6 @@ impl Encoding {
             _ => "",
         };
         #[cfg(not(target_os = "macos"))]
-        let upload = if source.is_camera() {
-            "d3d11upload ! "
-        } else {
-            ""
-        };
-        #[cfg(not(target_os = "macos"))]
         let camera_view = if source.is_camera() {
             " raw. ! queue name=camera_view_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert add-borders=true ! video/x-raw(memory:D3D11Memory),format=RGBA,width=640,height=360 ! d3d11download ! video/x-raw,format=RGBA ! appsink name=camera_view max-buffers=1 drop=true sync=false async=false wait-on-eos=false enable-last-sample=false"
         } else {
@@ -237,11 +248,7 @@ impl Encoding {
         };
         #[cfg(not(target_os = "macos"))]
         let processing = format!(
-            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {camera_decode}{cadence}videorate drop-only=true max-rate={} ! {upload}d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,width={},height={},framerate={}/1 ! clocksync ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} gop-size={} ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert add-borders=true ! video/x-raw(memory:D3D11Memory),format=NV12,width=960,height=540 ! d3d11download ! video/x-raw,format=NV12 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
-            mode.fps,
-            mode.width,
-            mode.height,
-            mode.fps,
+            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {camera_decode}{frames} ! clocksync ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} gop-size={} ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert add-borders=true ! video/x-raw(memory:D3D11Memory),format=NV12,width=960,height=540 ! d3d11download ! video/x-raw,format=NV12 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
             encoder.factory,
             rate.effective(None) / 1000,
             mode.fps
@@ -274,12 +281,13 @@ impl Encoding {
                 .property("is-live", true)
                 .build()
                 .context("GPU test source is unavailable.")?,
-            Target::Monitor(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+            Target::MonitorDxgi(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+                .property_from_str("capture-api", "dxgi")
                 .property("monitor-handle", handle)
                 .property("show-cursor", true)
                 .build()
                 .context("Monitor capture is unavailable.")?,
-            Target::MonitorWgc(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+            Target::Monitor(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
                 .property_from_str("capture-api", "wgc")
                 .property("monitor-handle", handle)
                 .property("show-cursor", true)
@@ -454,6 +462,15 @@ impl Encoding {
     }
 
     fn validate_dimensions(&self) -> Result<()> {
+        // Windows Graphics Capture fits resized input into the existing stream.
+        #[cfg(not(target_os = "macos"))]
+        if matches!(
+            self.capture.target,
+            Target::Window { .. } | Target::Monitor(_)
+        ) {
+            return Ok(());
+        }
+
         #[cfg(target_os = "macos")]
         if !matches!(self.capture.target, Target::Pattern) {
             let actual = crate::macos::enumerate()
@@ -762,6 +779,85 @@ mod camera_view_tests {
             );
             ensure!(wait_for_frame().is_some(), "Camera view did not resume");
             Ok(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+}
+
+#[cfg(all(test, windows))]
+mod screen_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Requires the Windows D3D11 runtime; run explicitly on local hardware"]
+    fn capture_resize_fits_new_frames_into_the_existing_stream() -> Result<()> {
+        gst::init()?;
+        let source = Source {
+            target: Target::Monitor(0),
+            ..crate::sources::fixture()
+        };
+        let frames = gpu_frames(
+            &source,
+            Mode {
+                width: 640,
+                height: 360,
+                fps: 30,
+                bitrate: 1_000_000,
+            },
+        );
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc is-live=true pattern=white ! capsfilter name=geometry ! d3d11upload ! {frames} ! d3d11download ! video/x-raw,format=NV12 ! appsink name=sink max-buffers=1 drop=true sync=false"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .expect("Resize test pipeline");
+        let geometry = pipeline.by_name("geometry").context("Resize test caps")?;
+        let sink = pipeline
+            .by_name("sink")
+            .and_downcast::<AppSink>()
+            .context("Resize test sink")?;
+        let set_dimensions = |width, height| {
+            geometry.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", width)
+                    .field("height", height)
+                    .build(),
+            );
+        };
+        set_dimensions(640, 360);
+        let result = (|| -> Result<()> {
+            pipeline.set_state(gst::State::Playing)?;
+            let check_frame = |pillarboxed: bool| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(50))
+                    else {
+                        continue;
+                    };
+                    let info = gstreamer_video::VideoInfo::from_caps(
+                        sample.caps().context("Resize test output caps")?,
+                    )?;
+                    ensure!(
+                        (info.width(), info.height()) == (640, 360),
+                        "Output size changed"
+                    );
+                    let pixels = sample
+                        .buffer()
+                        .context("Resize test frame")?
+                        .map_readable()?;
+                    let middle = info.stride()[0] as usize * 180;
+                    if pixels[middle + 320] > 200 && (pixels[middle + 16] < 32) == pillarboxed {
+                        return Ok(());
+                    }
+                }
+                bail!("Expected resized pixels and borders in the stream frame");
+            };
+            check_frame(false)?;
+            set_dimensions(320, 240);
+            check_frame(true)?;
+            set_dimensions(640, 360);
+            check_frame(false)
         })();
         pipeline.set_state(gst::State::Null)?;
         result

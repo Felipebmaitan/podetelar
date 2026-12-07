@@ -11,7 +11,8 @@ pub struct SourceInfo {
 #[derive(Clone)]
 pub enum Target {
     Monitor(u64),
-    MonitorWgc(u64),
+    #[cfg(not(target_os = "macos"))]
+    MonitorDxgi(u64),
     Window {
         handle: u64,
         pid: u32,

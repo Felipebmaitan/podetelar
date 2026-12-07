@@ -17,11 +17,17 @@ Unknown fields remain unavailable rather than inferred.
 ## Cloudflare relay for a Discord account
 
 Create a dedicated key in [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/turn/generate-credentials/).
-Set `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_KEY_SECRET` in the app's private
-environment. For production, add them to `shared/.env` after provisioning, keep
-the file mode 600, and recreate the app container with the normal Compose
-configuration. Keep the public SFU IPv4 and its media UDP port reachable from
-Cloudflare, which relays media to public IPv4 peers.
+For GitHub CD, store the key ID and secret in the `production` environment as
+`CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_KEY_SECRET`. The deployment sends
+them over the encrypted SSH connection and writes them into the private
+`shared/release.env`. The SSH server must accept `LC_PODETELAR_TURN_*` for the
+restricted deploy user. Run **Deploy VPS** with **Reapply Cloudflare TURN
+production secrets** when rotating the key on an already deployed release.
+To clear CD-managed credentials, remove both secrets and run the same option.
+
+For deployments outside GitHub CD, set the same variables in the app's private
+environment and recreate the app container. Keep the public SFU IPv4 and its
+media UDP port reachable from Cloudflare, which relays media to public IPv4 peers.
 
 In the administrator dashboard, open **Discord → Accounts**, expand the
 account and select **Use Cloudflare relay** under **Media routing**. This takes
@@ -30,7 +36,9 @@ joins from a Discord voice channel. People join and watch as usual. The app
 tries Cloudflare for that connection, including any media the participant
 publishes. If credentials cannot be issued or the first connection attempt
 fails, the app tries its usual media routing. Existing connections keep their
-current settings until the next join.
+current settings until the next join. While Cloudflare carries the media, the
+desktop app uses the normal default watching budget and adjusts to live
+receiver feedback, since the VPS speed test measures a different path.
 
 The API issues temporary credentials for the remaining room session, and
 keeps the TURN key on the server. Disabling the setting stops new issuance.

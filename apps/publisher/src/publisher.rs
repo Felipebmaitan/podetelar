@@ -203,6 +203,7 @@ pub struct Snapshot {
     pub active_selection: Option<SharingSelection>,
     pub self_preview: Latest,
     pub capacity: crate::network::Capacity,
+    pub can_test_connection: bool,
     pub testing_connection: bool,
 }
 
@@ -239,6 +240,7 @@ impl Default for Snapshot {
             active_selection: None,
             self_preview: Arc::default(),
             capacity: crate::network::Capacity::default(),
+            can_test_connection: false,
             testing_connection: false,
         }
     }
@@ -1203,6 +1205,7 @@ struct JoinRoute {
 struct Session {
     admission: Admission,
     room: Arc<Room>,
+    cloudflare_turn: bool,
     events: JoinHandle<()>,
     policy: watch::Receiver<StreamPolicy>,
     policy_updates: JoinHandle<()>,
@@ -1255,7 +1258,7 @@ impl Session {
                 "Dual-sharing qualification requires local media signaling."
             );
         }
-        let Some((room, mut events)) = ticket
+        let Some(((room, mut events), cloudflare_turn)) = ticket
             .run(
                 async move {
                     if let Some(options) = connection::cloudflare_options(access.cloudflare_turn)
@@ -1265,7 +1268,7 @@ impl Session {
                         )
                         .await
                     {
-                        return Ok(connected);
+                        return Ok((connected, true));
                     }
                     tokio::time::timeout(
                         Duration::from_secs(15),
@@ -1277,9 +1280,10 @@ impl Session {
                     )
                     .await
                     .context("Media connection timed out.")?
+                    .map(|connected| (connected, false))
                     .map_err(|_| anyhow::anyhow!("Could not connect to the media server."))
                 },
-                |(room, _)| async move {
+                |((room, _), _)| async move {
                     let _ = room.close().await;
                 },
             )
@@ -1361,12 +1365,25 @@ impl Session {
         Ok(Some(Self {
             admission: pending_admission.0.take().expect("Accepted room admission"),
             room,
+            cloudflare_turn,
             events,
             policy,
             policy_updates,
             ended_video,
             expected_audio,
         }))
+    }
+
+    fn start_connection_test(&self) -> Option<ConnectionProbe> {
+        // The HTTP speed test goes straight to the VPS. The relayed connection
+        // relies on the normal default capacity and live receiver feedback.
+        if self.cloudflare_turn {
+            return None;
+        }
+        let admission = self.admission.clone();
+        Some(ConnectionProbe(tokio::spawn(async move {
+            admission.measure_connection().await
+        })))
     }
 
     async fn close(self) {
@@ -1722,6 +1739,7 @@ async fn worker(
                     capacity = crate::network::Capacity::default();
                     update(&snapshot, |state| {
                         state.capacity = capacity.clone();
+                        state.can_test_connection = false;
                         state.testing_connection = false;
                     });
                     playback = crate::playback::Playback::new();
@@ -1754,17 +1772,15 @@ async fn worker(
                     )
                     .await?;
                     if let Some(joined) = joined {
-                        let admission = joined.admission.clone();
-                        probe = Some(ConnectionProbe(tokio::spawn(async move {
-                            admission.measure_connection().await
-                        })));
+                        probe = joined.start_connection_test();
                         update(&snapshot, |state| {
                             state.connection = "connected";
                             state.profile_access = Some(joined.admission.clone());
                             state.stream_policy = joined.policy.borrow().clone();
                             state.policy_notice = "";
                             state.room_name = joined.admission.room_name.clone();
-                            state.testing_connection = true;
+                            state.can_test_connection = !joined.cloudflare_turn;
+                            state.testing_connection = probe.is_some();
                         });
                         session = Some(joined);
                     } else {
@@ -1941,6 +1957,7 @@ async fn worker(
                     capacity = crate::network::Capacity::default();
                     update(&snapshot, |state| {
                         state.capacity = capacity.clone();
+                        state.can_test_connection = false;
                         state.testing_connection = false;
                     });
                     if let Some(joined) = session.as_ref() {
@@ -1987,14 +2004,8 @@ async fn worker(
                 }
                 Command::MeasureConnection => {
                     let joined = session.as_ref().context("Join a room first.")?;
-                    if let Some(job) = probe.take() {
-                        job.abort();
-                    }
-                    let admission = joined.admission.clone();
-                    probe = Some(ConnectionProbe(tokio::spawn(async move {
-                        admission.measure_connection().await
-                    })));
-                    update(&snapshot, |state| state.testing_connection = true);
+                    probe = joined.start_connection_test();
+                    update(&snapshot, |state| state.testing_connection = probe.is_some());
                 }
                 Command::Watch { id, kind, enabled } => {
                     session.as_ref().context("Join a room first.")?;

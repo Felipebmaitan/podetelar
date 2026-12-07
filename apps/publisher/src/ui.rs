@@ -1254,7 +1254,10 @@ impl PublisherUi {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
-                        state.connection == "connected" && !state.testing_connection && !state.busy,
+                        state.connection == "connected"
+                            && state.can_test_connection
+                            && !state.testing_connection
+                            && !state.busy,
                         egui::Button::new(tr(if state.capacity.download_bps.is_some() || failed {
                             "Test again"
                         } else {

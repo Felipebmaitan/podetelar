@@ -5,6 +5,11 @@ on:
     branches: [main]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      refresh_cloudflare_turn:
+        description: Reapply Cloudflare TURN production secrets even if the server is current
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -57,8 +62,18 @@ jobs:
           DEPLOY_HOST: ${{ vars.VPS_HOST }}
           DEPLOY_USER: ${{ vars.VPS_USER }}
           DEPLOY_SHA: ${{ steps.target.outputs.sha }}
+          REFRESH_CLOUDFLARE_TURN: ${{ inputs.refresh_cloudflare_turn }}
+          LC_PODETELAR_TURN_KEY_ID: ${{ secrets.CLOUDFLARE_TURN_KEY_ID }}
+          LC_PODETELAR_TURN_KEY_SECRET: ${{ secrets.CLOUDFLARE_TURN_KEY_SECRET }}
         run: |
           set -euo pipefail
+          if [[ -n "$LC_PODETELAR_TURN_KEY_ID" || -n "$LC_PODETELAR_TURN_KEY_SECRET" ]]; then
+            [[ "$LC_PODETELAR_TURN_KEY_ID" =~ ^[a-f0-9]{32}$ && "$LC_PODETELAR_TURN_KEY_SECRET" =~ ^[a-f0-9]{64}$ ]] ||
+              { echo 'Set both production Cloudflare TURN secrets to valid values'; exit 1; }
+            export LC_PODETELAR_TURN_MODE=set
+          elif [[ "$REFRESH_CLOUDFLARE_TURN" == true ]]; then
+            export LC_PODETELAR_TURN_MODE=clear
+          fi
           umask 077
           key=$(mktemp)
           hosts=$(mktemp)
@@ -68,11 +83,21 @@ jobs:
           active=$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" \
             -o ConnectTimeout=15 -i "$key" "$DEPLOY_USER@$DEPLOY_HOST" current)
           [[ "$active" =~ ^[a-f0-9]{40}$ ]]
-          if [[ $(python3 deploy/production/server-changes.py "$active" "$DEPLOY_SHA") != true ]]; then
+          if [[ "$REFRESH_CLOUDFLARE_TURN" != true && $(python3 deploy/production/server-changes.py "$active" "$DEPLOY_SHA") != true ]]; then
             echo 'No server changes since active release; skipping source transfer, builds and restart'
             exit 0
           fi
           git archive --format=tar "$DEPLOY_SHA" | gzip -n | \
             ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" \
               -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-              -i "$key" "$DEPLOY_USER@$DEPLOY_HOST" "deploy $DEPLOY_SHA"
+              -o 'SendEnv=LC_PODETELAR_TURN_*' \
+              -i "$key" "$DEPLOY_USER@$DEPLOY_HOST" "deploy $DEPLOY_SHA" |
+            awk -v mode="${LC_PODETELAR_TURN_MODE:-}" '
+              { print }
+              $0 == "Cloudflare TURN deployment mode applied: " mode { applied = 1 }
+              END {
+                if (mode != "" && !applied) {
+                  print "VPS did not acknowledge Cloudflare TURN configuration. Check SSH AcceptEnv." > "/dev/stderr"
+                  exit 1
+                }
+              }'

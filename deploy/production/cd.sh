@@ -3,6 +3,21 @@ set -Eeuo pipefail
 umask 077
 root=/opt/podetelar
 state=$root/shared
+turn_mode=${LC_PODETELAR_TURN_MODE:-}
+turn_id=${LC_PODETELAR_TURN_KEY_ID:-}
+turn_secret=${LC_PODETELAR_TURN_KEY_SECRET:-}
+unset LC_PODETELAR_TURN_MODE LC_PODETELAR_TURN_KEY_ID LC_PODETELAR_TURN_KEY_SECRET
+case "$turn_mode" in
+  set)
+    [[ "$turn_id" =~ ^[a-f0-9]{32}$ && "$turn_secret" =~ ^[a-f0-9]{64}$ ]] ||
+      { echo 'Invalid Cloudflare TURN deployment credentials' >&2; exit 1; }
+    ;;
+  clear|'')
+    [[ -z "$turn_id" && -z "$turn_secret" ]] ||
+      { echo 'Cloudflare TURN deployment mode missing or invalid' >&2; exit 1; }
+    ;;
+  *) echo 'Invalid Cloudflare TURN deployment mode' >&2; exit 1 ;;
+esac
 commit=${1:?Expected commit}
 [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
 release=$root/releases/$commit
@@ -68,6 +83,15 @@ if ! grep -q '^prometheus_port:' "$state/livekit.yaml"; then
 fi
 grep -Eq '^prometheus_port: *6789 *$' "$state/livekit.yaml"
 printf 'APP_IMAGE=%s\nLIVEKIT_USAGE_IMAGE=%s\n' "$app" "$sfu" > "$backup/release-next.env"
+case "$turn_mode" in
+  set)
+    printf 'CLOUDFLARE_TURN_KEY_ID=%s\nCLOUDFLARE_TURN_KEY_SECRET=%s\n' "$turn_id" "$turn_secret" >> "$backup/release-next.env"
+    ;;
+  '')
+    sed -n '/^CLOUDFLARE_TURN_KEY_ID=/p; /^CLOUDFLARE_TURN_KEY_SECRET=/p' "$state/release.env" >> "$backup/release-next.env"
+    ;;
+esac
+unset turn_secret turn_id
 atomic_copy "$backup/release-next.env" "$state/release.env"
 activate_link "$release"
 compose up -d --no-deps --wait --wait-timeout 90 livekit app
@@ -100,4 +124,7 @@ cmp "$backup/other-containers.before" "$backup/other-containers.after"
 [[ $(sudo -n docker inspect --format '{{.Config.Image}}' podetelar-production-app-1) == "$app" ]]
 printf '%s\n' "$commit" > "$state/deployed-commit"
 trap - ERR HUP TERM
+if [[ -n "$turn_mode" ]]; then
+  printf 'Cloudflare TURN deployment mode applied: %s\n' "$turn_mode"
+fi
 echo "Deployed $commit; existing database/traffic, credentials, portable download and unrelated services retained. Backup: $backup"

@@ -1816,6 +1816,16 @@ impl PublisherUi {
                             ui.spacing_mut().slider_width = slider_size.y;
                             ui.spacing_mut().slider_rail_height = 3.0;
                             let widgets = &mut ui.visuals_mut().widgets;
+                            // egui extends the selected fill by the rail's corner radius.
+                            // Keep that extension under the thumb and preserve its bounds at both ends.
+                            for widget in [
+                                &mut widgets.inactive,
+                                &mut widgets.hovered,
+                                &mut widgets.active,
+                            ] {
+                                widget.corner_radius = egui::CornerRadius::same(1);
+                                widget.expansion = 0.0;
+                            }
                             widgets.inactive.bg_fill = p.control_hover;
                             widgets.inactive.fg_stroke = egui::Stroke::new(3.0, p.accent);
                             for widget in [&mut widgets.hovered, &mut widgets.active] {
@@ -5636,10 +5646,11 @@ mod tests {
     }
 
     #[test]
-    fn speaker_opens_a_vertical_slider_and_changes_volume_at_the_bottom() {
+    fn speaker_opens_a_vertical_slider_with_fill_below_the_thumb() {
         let mut app = app();
         let ctx = egui::Context::default();
         configure_theme(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let tile = Tile {
             id: "volume-test".into(),
             kind: crate::preview::Kind::Screen,
@@ -5650,7 +5661,7 @@ mod tests {
             presentation: Default::default(),
             frames: Default::default(),
             received_bps: Default::default(),
-            volume: std::sync::Arc::new(63.into()),
+            volume: std::sync::Arc::new(15.into()),
             audio: Default::default(),
             status: String::new(),
         };
@@ -5706,7 +5717,7 @@ mod tests {
         let speaker = stop + egui::vec2(36.0, 0.0);
         let popup = click(speaker);
         assert!(egui::Popup::is_any_open(&ctx));
-        assert_eq!(tile.volume.load(Ordering::Relaxed), 63);
+        assert_eq!(tile.volume.load(Ordering::Relaxed), 15);
         let rail = popup
             .shapes
             .iter()
@@ -5724,8 +5735,34 @@ mod tests {
             (rail.center().x - speaker.x).abs() <= 2.0,
             "Rail {rail:?} should align with the speaker at {speaker:?}"
         );
-        click(rail.center_bottom() - egui::vec2(0.0, 1.0));
-        assert_eq!(tile.volume.load(Ordering::Relaxed), 0);
+        let assert_slider_geometry = |output: &egui::FullOutput| {
+            let accent = palette().accent;
+            let rects = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect.center().x == rail.center().x => Some(rect),
+                _ => None,
+            });
+            let fill = rects
+                .clone()
+                .find(|rect| rect.rect.width() == rail.width() && rect.fill == accent)
+                .expect("Accent fill on the volume rail");
+            let thumb = rects
+                .filter(|rect| rect.rect.width() > rail.width())
+                .find(|rect| rect.fill == accent || rect.stroke.color == accent)
+                .expect("Volume thumb");
+            assert!(fill.rect.top() >= thumb.rect.top());
+            assert!(thumb.rect.top() >= rail.top() - 0.01);
+            assert!(thumb.rect.bottom() <= rail.bottom() + 0.01);
+        };
+        assert_slider_geometry(&popup);
+
+        let inset = egui::vec2(0.0, 1.0);
+        for (position, value) in [
+            (rail.center_bottom() - inset, 0),
+            (rail.center_top() + inset, 100),
+        ] {
+            assert_slider_geometry(&click(position));
+            assert_eq!(tile.volume.load(Ordering::Relaxed), value);
+        }
         assert!(egui::Popup::is_any_open(&ctx));
     }
 

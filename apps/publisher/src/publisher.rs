@@ -1255,13 +1255,25 @@ impl Session {
                 "Dual-sharing qualification requires local media signaling."
             );
         }
-        let options = connection::options(route.transport);
         let Some((room, mut events)) = ticket
             .run(
                 async move {
+                    if let Some(options) = connection::cloudflare_options(access.cloudflare_turn)
+                        && let Ok(Ok(connected)) = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            Room::connect(&access.server_url, &access.token, options),
+                        )
+                        .await
+                    {
+                        return Ok(connected);
+                    }
                     tokio::time::timeout(
                         Duration::from_secs(15),
-                        Room::connect(&access.server_url, &access.token, options),
+                        Room::connect(
+                            &access.server_url,
+                            &access.token,
+                            connection::options(route.transport),
+                        ),
                     )
                     .await
                     .context("Media connection timed out.")?

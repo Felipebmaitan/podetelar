@@ -74,6 +74,8 @@ pub enum PreviewDelivery {
 pub struct MediaAccess {
     pub server_url: String,
     pub token: String,
+    #[serde(default)]
+    pub cloudflare_turn: Vec<crate::connection::CloudflareTurnServer>,
 }
 
 #[derive(Deserialize)]
@@ -579,6 +581,7 @@ impl Admission {
                     .join(&format!("api/rooms/{}/native-media-token", self.room_id))?,
             )
             .header("Origin", self.origin.origin().ascii_serialization())
+            .header("X-PodeTelar-Cloudflare-Turn", "1")
             .json(&serde_json::json!({"hardwareDecoders": decoders.names()}))
             .send()
             .await

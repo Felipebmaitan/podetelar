@@ -276,8 +276,9 @@ and [LiveKit ports](https://docs.livekit.io/transport/self-hosting/ports-firewal
 
 Before rollout, test actual DNS/proxy status, trusted certificates and renewal,
 Discord invitations, native Load/Join/reconnect/revocation, direct bandwidth tests
-and downloads, and forced TURN while UDP is unavailable. Confirm selected media
-candidates reach the VPS and Cloudflare carries no media/bulk probe traffic.
+and downloads, and forced TURN while UDP is unavailable. Confirm the ordinary
+Cloudflare website proxy carries no media or bulk probe traffic. To relay media
+for specific accounts, see [Cloudflare relay setup](network.md#cloudflare-relay-for-a-discord-account).
 Local tests establish routing and authority, not production TLS, CDN behavior or
 restrictive-network qualification. Apply DNS and proxy configuration explicitly as part of rollout.
 

@@ -6,13 +6,42 @@ native SDK starts an ICE restart so it can find a usable route sooner. Short
 interruptions can recover in place, and a failed restart still falls back to
 a full reconnect. The app restores existing Watch selections when media returns.
 The SDK bounds reconnect starts to ten attempts over 60 seconds, with a ten-second
-signaling timeout and the app's 15-second initial join deadline. Terminal failure
+signaling timeout and a 15-second deadline for the usual join attempt. Terminal failure
 requires an explicit retry.
 
 Diagnostics expose aggregate route, RTT and RTP counters. Candidate addresses,
 SDP, credentials and raw RTC reports stay out of UI snapshots and logs. The
 administrator-protected `/api/diagnostics` returns aggregate signaling counters.
 Unknown fields remain unavailable rather than inferred.
+
+## Cloudflare relay for a Discord account
+
+Create a dedicated key in [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/turn/generate-credentials/).
+Set `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_KEY_SECRET` in the app's private
+environment. For production, add them to `shared/.env` after provisioning, keep
+the file mode 600, and recreate the app container with the normal Compose
+configuration. Keep the public SFU IPv4 and its media UDP port reachable from
+Cloudflare, which relays media to public IPv4 peers.
+
+In the administrator dashboard, open **Discord → Accounts**, expand the
+account and select **Use Cloudflare relay** under **Media routing**. This takes
+effect on that account's next room join in a current desktop app, including
+joins from a Discord voice channel. People join and watch as usual. The app
+tries Cloudflare for that connection, including any media the participant
+publishes. If credentials cannot be issued or the first connection attempt
+fails, the app tries its usual media routing. Existing connections keep their
+current settings until the next join.
+
+The API issues temporary credentials for the remaining room session, and
+keeps the TURN key on the server. Disabling the setting stops new issuance.
+The VPS still sends a copy of each subscribed stream to the relay. Cloudflare
+tracks that traffic under [Realtime pricing](https://developers.cloudflare.com/realtime/sfu/platform/pricing/).
+
+To qualify on the deployed server, watch the same live stream from a selected
+account and an unselected account. Confirm the selected desktop connection
+uses a relay and verify the allocation in Cloudflare Realtime analytics. Unset
+the preference and rejoin to compare playback, loss and RTT from the affected
+network. A connected room alone may indicate successful fallback.
 
 ## Linux qualification overlay
 

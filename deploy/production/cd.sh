@@ -39,7 +39,18 @@ old=$(readlink -f "$root/current")
 compose() { sudo -n docker compose --env-file "$state/.env" --env-file "$state/release.env" -f "$root/current/deploy/production/compose.yaml" "$@"; }
 app=podetelar/app:$commit
 build() { sudo -n env DOCKER_BUILDKIT=0 docker build --memory="$1" --cpu-period=100000 --cpu-quota=100000 "${@:2}"; }
-build 768m -t "$app" "$release"
+require_running_image() {
+  local service=$1 image=$2 running
+  running=$(sudo -n docker inspect --format '{{.Image}}' "podetelar-production-$service-1")
+  [[ "$running" == "$(sudo -n docker image inspect --format '{{.Id}}' "$image")" ]] ||
+    { echo "Active $service image does not match its release tag" >&2; exit 1; }
+}
+if [[ "$old" == "$release" ]]; then
+  # Reapplying credentials must leave the rollback image under its original tag.
+  require_running_image app "$app"
+else
+  build 768m -t "$app" "$release"
+fi
 # Refuse stale download metadata before changing any running service or state.
 sudo -n docker run --rm --network none --read-only \
   --mount "type=bind,source=$state/publisher,target=/publisher,readonly" \
@@ -47,7 +58,9 @@ sudo -n docker run --rm --network none --read-only \
   "import { loadPublisher } from './apps/server/dist/distribution.js'; await loadPublisher('/publisher');"
 sfu_hash=$(cat "$release"/deploy/livekit-usage/{Dockerfile,stats.patch,usage_metrics.go,stream-policy.patch,stream_policy*.go} | sha256sum | cut -c1-40)
 sfu=podetelar/livekit-usage:$sfu_hash
-if ! sudo -n docker image inspect "$sfu" >/dev/null 2>&1; then
+if [[ "$old" == "$release" ]]; then
+  require_running_image livekit "$sfu"
+elif ! sudo -n docker image inspect "$sfu" >/dev/null 2>&1; then
   build 1536m -f "$release/deploy/livekit-usage/Dockerfile" -t "$sfu" "$release"
 fi
 backup=$state/backups/cd-$commit-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM

@@ -5650,6 +5650,7 @@ mod tests {
         let mut app = app();
         let ctx = egui::Context::default();
         configure_theme(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let tile = Tile {
             id: "volume-test".into(),
             kind: crate::preview::Kind::Screen,
@@ -5660,7 +5661,7 @@ mod tests {
             presentation: Default::default(),
             frames: Default::default(),
             received_bps: Default::default(),
-            volume: std::sync::Arc::new(63.into()),
+            volume: std::sync::Arc::new(15.into()),
             audio: Default::default(),
             status: String::new(),
         };
@@ -5716,7 +5717,7 @@ mod tests {
         let speaker = stop + egui::vec2(36.0, 0.0);
         let popup = click(speaker);
         assert!(egui::Popup::is_any_open(&ctx));
-        assert_eq!(tile.volume.load(Ordering::Relaxed), 63);
+        assert_eq!(tile.volume.load(Ordering::Relaxed), 15);
         let rail = popup
             .shapes
             .iter()

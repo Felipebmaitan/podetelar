@@ -56,8 +56,14 @@ disabled. Install `cd-receive.py` at `/opt/podetelar/cd/receive.py` and authoriz
 its public key as `restrict,command="/usr/bin/python3 /opt/podetelar/cd/receive.py"`.
 Use the previously verified server host keys, never an unverified keyscan in CI.
 
-The receiver accepts only `current` (the active SHA) or `deploy <40-character-SHA>` plus a bounded source
-archive. It rejects links/traversal/private state and stages immutable releases.
+The receiver reports the active SHA with `current` and its protocol with
+`capabilities`. The `deploy-turn-v1 <40-character-SHA>` command reads a bounded
+private configuration header followed by the compressed source archive. It
+rejects links, traversal and private state files and stages immutable releases.
+On the first deployment with this protocol, the legacy `deploy` command stages
+the checked source and updates the receiver before the workflow sends secrets.
+If a different account owns `/opt/podetelar/cd/receive.py`, have its owner install
+the reviewed receiver from `deploy/production/cd-receive.py` and rerun Deploy VPS.
 The release script builds before activation, creates an integrity-checked SQLite
 online backup (including committed WAL pages), and preserves the original database
 inode, credentials and publisher manifest. It checks every saved traffic bucket

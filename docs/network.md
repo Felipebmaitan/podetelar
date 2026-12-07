@@ -19,9 +19,8 @@ Unknown fields remain unavailable rather than inferred.
 Create a dedicated key in [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/turn/generate-credentials/).
 For GitHub CD, store the key ID and secret in the `production` environment as
 `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_KEY_SECRET`. The deployment sends
-them over the encrypted SSH connection and writes them into the private
-`shared/release.env`. The SSH server must accept `LC_PODETELAR_TURN_*` for the
-restricted deploy user. Run **Deploy VPS** with **Reapply Cloudflare TURN
+them on the restricted SSH command’s standard input and writes them into the
+private `shared/release.env`. Run **Deploy VPS** with **Reapply Cloudflare TURN
 production secrets** when rotating the key on an already deployed release.
 To clear CD-managed credentials, remove both secrets and run the same option.
 

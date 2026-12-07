@@ -3,25 +3,36 @@ set -Eeuo pipefail
 umask 077
 root=/opt/podetelar
 state=$root/shared
-turn_mode=${LC_PODETELAR_TURN_MODE:-}
-turn_id=${LC_PODETELAR_TURN_KEY_ID:-}
-turn_secret=${LC_PODETELAR_TURN_KEY_SECRET:-}
-unset LC_PODETELAR_TURN_MODE LC_PODETELAR_TURN_KEY_ID LC_PODETELAR_TURN_KEY_SECRET
-case "$turn_mode" in
-  set)
-    [[ "$turn_id" =~ ^[a-f0-9]{32}$ && "$turn_secret" =~ ^[a-f0-9]{64}$ ]] ||
-      { echo 'Invalid Cloudflare TURN deployment credentials' >&2; exit 1; }
-    ;;
-  clear|'')
-    [[ -z "$turn_id" && -z "$turn_secret" ]] ||
-      { echo 'Cloudflare TURN deployment mode missing or invalid' >&2; exit 1; }
-    ;;
-  *) echo 'Invalid Cloudflare TURN deployment mode' >&2; exit 1 ;;
-esac
 commit=${1:?Expected commit}
 [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
 release=$root/releases/$commit
 [[ $(readlink -f "$root") == "$root" && $(readlink -f "$state") == "$state" ]] || exit 1
+if [[ $# == 1 ]]; then
+  # The legacy SSH receiver can stage reviewed source to upgrade its protocol.
+  # This pass changes only the receiver. A second request activates the release.
+  receiver=$root/cd/receive.py
+  [[ -f "$receiver" && ! -L "$receiver" && -O "$receiver" ]] ||
+    { echo 'Install the updated deployment receiver as its owner before deploying' >&2; exit 1; }
+  temporary=$(mktemp "$receiver.XXXXXX")
+  trap 'rm -f "$temporary"' EXIT
+  cp -- "$release/deploy/production/cd-receive.py" "$temporary"
+  chmod --reference="$receiver" "$temporary"
+  mv -Tf -- "$temporary" "$receiver"
+  echo 'Updated the restricted deployment receiver'
+  exit 0
+fi
+[[ $# == 2 && "$2" == --turn-config-stdin ]] || exit 1
+IFS= read -r turn_mode
+case "$turn_mode" in
+  set)
+    IFS= read -r turn_id
+    IFS= read -r turn_secret
+    [[ "$turn_id" =~ ^[a-f0-9]{32}$ && "$turn_secret" =~ ^[a-f0-9]{64}$ ]] ||
+      { echo 'Invalid Cloudflare TURN deployment credentials' >&2; exit 1; }
+    ;;
+  clear) ;;
+  *) echo 'Invalid Cloudflare TURN deployment mode' >&2; exit 1 ;;
+esac
 [[ -f "$state/data/podetelar.db" && ! -L "$state/data/podetelar.db" ]] || exit 1
 old=$(readlink -f "$root/current")
 [[ "$old" == "$root/releases/"* ]] || exit 1
@@ -83,14 +94,9 @@ if ! grep -q '^prometheus_port:' "$state/livekit.yaml"; then
 fi
 grep -Eq '^prometheus_port: *6789 *$' "$state/livekit.yaml"
 printf 'APP_IMAGE=%s\nLIVEKIT_USAGE_IMAGE=%s\n' "$app" "$sfu" > "$backup/release-next.env"
-case "$turn_mode" in
-  set)
-    printf 'CLOUDFLARE_TURN_KEY_ID=%s\nCLOUDFLARE_TURN_KEY_SECRET=%s\n' "$turn_id" "$turn_secret" >> "$backup/release-next.env"
-    ;;
-  '')
-    sed -n '/^CLOUDFLARE_TURN_KEY_ID=/p; /^CLOUDFLARE_TURN_KEY_SECRET=/p' "$state/release.env" >> "$backup/release-next.env"
-    ;;
-esac
+if [[ "$turn_mode" == set ]]; then
+  printf 'CLOUDFLARE_TURN_KEY_ID=%s\nCLOUDFLARE_TURN_KEY_SECRET=%s\n' "$turn_id" "$turn_secret" >> "$backup/release-next.env"
+fi
 unset turn_secret turn_id
 atomic_copy "$backup/release-next.env" "$state/release.env"
 activate_link "$release"
@@ -124,7 +130,5 @@ cmp "$backup/other-containers.before" "$backup/other-containers.after"
 [[ $(sudo -n docker inspect --format '{{.Config.Image}}' podetelar-production-app-1) == "$app" ]]
 printf '%s\n' "$commit" > "$state/deployed-commit"
 trap - ERR HUP TERM
-if [[ -n "$turn_mode" ]]; then
-  printf 'Cloudflare TURN deployment mode applied: %s\n' "$turn_mode"
-fi
+printf 'Cloudflare TURN deployment mode applied: %s\n' "$turn_mode"
 echo "Deployed $commit; existing database/traffic, credentials, portable download and unrelated services retained. Backup: $backup"

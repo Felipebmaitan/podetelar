@@ -42,9 +42,18 @@ export class Accounts {
   ) {
     this.db = new DatabaseSync(path);
     this.db.exec(`PRAGMA foreign_keys=ON;PRAGMA busy_timeout=5000;
-      CREATE TABLE IF NOT EXISTS discord_accounts(user_id TEXT PRIMARY KEY,display_name TEXT NOT NULL,avatar_hash TEXT,disabled INTEGER NOT NULL DEFAULT 0,avatar_hidden INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS discord_accounts(user_id TEXT PRIMARY KEY,display_name TEXT NOT NULL,avatar_hash TEXT,disabled INTEGER NOT NULL DEFAULT 0,avatar_hidden INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,cloudflare_turn INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS discord_logins(id TEXT PRIMARY KEY,token_hash TEXT NOT NULL UNIQUE,user_id TEXT NOT NULL REFERENCES discord_accounts(user_id) ON DELETE CASCADE,issuer TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS discord_logins_user ON discord_logins(user_id,expires_at);`);
+    if (
+      !this.db
+        .prepare("PRAGMA table_info(discord_accounts)")
+        .all()
+        .some((column) => column.name === "cloudflare_turn")
+    )
+      this.db.exec(
+        "ALTER TABLE discord_accounts ADD COLUMN cloudflare_turn INTEGER NOT NULL DEFAULT 0",
+      );
   }
   start(challenge: string) {
     this.prune();
@@ -233,13 +242,22 @@ export class Accounts {
   directory(offset: number) {
     const rows = this.db
       .prepare(
-        `SELECT a.user_id AS userId,a.display_name AS displayName,a.disabled,a.avatar_hidden AS avatarHidden,a.updated_at AS updatedAt,(SELECT COUNT(*) FROM discord_logins l WHERE l.user_id=a.user_id AND l.expires_at>?) AS loginCount FROM discord_accounts a ORDER BY a.updated_at DESC,a.user_id LIMIT 25 OFFSET ?`,
+        `SELECT a.user_id AS userId,a.display_name AS displayName,a.disabled,a.avatar_hidden AS avatarHidden,a.cloudflare_turn AS cloudflareTurn,a.updated_at AS updatedAt,(SELECT COUNT(*) FROM discord_logins l WHERE l.user_id=a.user_id AND l.expires_at>?) AS loginCount FROM discord_accounts a ORDER BY a.updated_at DESC,a.user_id LIMIT 25 OFFSET ?`,
       )
       .all(this.now(), offset);
     return {
       accounts: rows.slice(0, 24),
       nextOffset: rows.length > 24 ? offset + 24 : null,
     };
+  }
+  cloudflareTurnEnabled(user: string) {
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM discord_accounts WHERE user_id=? AND disabled=0 AND cloudflare_turn=1",
+        )
+        .get(user),
+    );
   }
   manage(
     user: string,
@@ -249,7 +267,9 @@ export class Accounts {
       | "revoke"
       | "delete"
       | "hide-avatar"
-      | "show-avatar",
+      | "show-avatar"
+      | "enable-cloudflare-turn"
+      | "disable-cloudflare-turn",
   ) {
     if (
       !this.db
@@ -269,6 +289,15 @@ export class Accounts {
       this.db
         .prepare("UPDATE discord_accounts SET avatar_hidden=? WHERE user_id=?")
         .run(Number(action === "hide-avatar"), user);
+    if (
+      action === "enable-cloudflare-turn" ||
+      action === "disable-cloudflare-turn"
+    )
+      this.db
+        .prepare(
+          "UPDATE discord_accounts SET cloudflare_turn=? WHERE user_id=?",
+        )
+        .run(Number(action === "enable-cloudflare-turn"), user);
     return true;
   }
   private prune() {

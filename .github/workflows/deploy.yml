@@ -5,6 +5,11 @@ on:
     branches: [main]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      refresh_cloudflare_turn:
+        description: Reapply Cloudflare TURN production secrets even if the server is current
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -57,22 +62,54 @@ jobs:
           DEPLOY_HOST: ${{ vars.VPS_HOST }}
           DEPLOY_USER: ${{ vars.VPS_USER }}
           DEPLOY_SHA: ${{ steps.target.outputs.sha }}
+          REFRESH_CLOUDFLARE_TURN: ${{ inputs.refresh_cloudflare_turn }}
+          CLOUDFLARE_TURN_KEY_ID: ${{ secrets.CLOUDFLARE_TURN_KEY_ID }}
+          CLOUDFLARE_TURN_KEY_SECRET: ${{ secrets.CLOUDFLARE_TURN_KEY_SECRET }}
         run: |
           set -euo pipefail
+          if [[ -n "$CLOUDFLARE_TURN_KEY_ID" || -n "$CLOUDFLARE_TURN_KEY_SECRET" ]]; then
+            [[ "$CLOUDFLARE_TURN_KEY_ID" =~ ^[a-f0-9]{32}$ && "$CLOUDFLARE_TURN_KEY_SECRET" =~ ^[a-f0-9]{64}$ ]] ||
+              { echo 'Set both production Cloudflare TURN secrets to valid values'; exit 1; }
+            turn_mode=set
+          else
+            turn_mode=clear
+          fi
+          # Do not make TURN values available to SSH environment forwarding.
+          export -n CLOUDFLARE_TURN_KEY_ID CLOUDFLARE_TURN_KEY_SECRET
           umask 077
           key=$(mktemp)
           hosts=$(mktemp)
           trap 'rm -f "$key" "$hosts"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$key"
           printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
-          active=$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" \
-            -o ConnectTimeout=15 -i "$key" "$DEPLOY_USER@$DEPLOY_HOST" current)
+          remote=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts"
+            -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3
+            -i "$key" "$DEPLOY_USER@$DEPLOY_HOST")
+          active=$("${remote[@]}" current)
           [[ "$active" =~ ^[a-f0-9]{40}$ ]]
-          if [[ $(python3 deploy/production/server-changes.py "$active" "$DEPLOY_SHA") != true ]]; then
+          if [[ "$REFRESH_CLOUDFLARE_TURN" != true && $(python3 deploy/production/server-changes.py "$active" "$DEPLOY_SHA") != true ]]; then
             echo 'No server changes since active release; skipping source transfer, builds and restart'
             exit 0
           fi
-          git archive --format=tar "$DEPLOY_SHA" | gzip -n | \
-            ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" \
-              -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-              -i "$key" "$DEPLOY_USER@$DEPLOY_HOST" "deploy $DEPLOY_SHA"
+          source_archive() { git archive --format=tar "$DEPLOY_SHA" | gzip -n; }
+          if [[ $("${remote[@]}" capabilities 2>/dev/null || true) != turn-v1 ]]; then
+            source_archive | "${remote[@]}" "deploy $DEPLOY_SHA"
+            [[ $("${remote[@]}" capabilities) == turn-v1 ]] ||
+              { echo 'The VPS deployment receiver does not support private TURN configuration'; exit 1; }
+          fi
+          {
+            printf '%s\n' "$turn_mode"
+            if [[ "$turn_mode" == set ]]; then
+              printf '%s\n' "$CLOUDFLARE_TURN_KEY_ID" "$CLOUDFLARE_TURN_KEY_SECRET"
+            fi
+            source_archive
+          } | "${remote[@]}" "deploy-turn-v1 $DEPLOY_SHA" |
+            awk -v mode="$turn_mode" '
+              { print }
+              $0 == "Cloudflare TURN deployment mode applied: " mode { applied = 1 }
+              END {
+                if (!applied) {
+                  print "VPS did not acknowledge the Cloudflare TURN configuration." > "/dev/stderr"
+                  exit 1
+                }
+              }'

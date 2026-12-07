@@ -11,8 +11,14 @@ type Account = {
   displayName: string;
   disabled: number;
   avatarHidden: number;
+  cloudflareTurn: number;
   updatedAt: number;
   loginCount: number;
+};
+type AccountDirectory = {
+  accounts: Account[];
+  nextOffset: number | null;
+  cloudflareTurnAvailable: boolean;
 };
 type Login = { id: string; createdAt: number; expiresAt: number };
 type AccountAction = "delete" | "disable" | "revoke";
@@ -34,10 +40,7 @@ const confirmations = {
   },
 };
 export function AdminAccounts({ onExpired }: { onExpired: () => void }) {
-  const [data, setData] = useState<{
-      accounts: Account[];
-      nextOffset: number | null;
-    } | null>(null),
+  const [data, setData] = useState<AccountDirectory | null>(null),
     [offset, setOffset] = useState(0),
     [revision, setRevision] = useState(0),
     [error, setError] = useState(""),
@@ -64,12 +67,12 @@ export function AdminAccounts({ onExpired }: { onExpired: () => void }) {
       if (pending || document.hidden) return;
       pending = true;
       try {
-        const value = await request<{
-          accounts: Account[];
-          nextOffset: number | null;
-        }>(`/api/admin/accounts?offset=${offset}`, {
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]),
-        });
+        const value = await request<AccountDirectory>(
+          `/api/admin/accounts?offset=${offset}`,
+          {
+            signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]),
+          },
+        );
         if (!abort.signal.aborted) setData(value);
       } catch (e) {
         if (abort.signal.aborted) return;
@@ -228,6 +231,33 @@ export function AdminAccounts({ onExpired }: { onExpired: () => void }) {
                           {a.avatarHidden
                             ? "Show Discord avatar"
                             : "Hide Discord avatar"}
+                        </button>
+                      </ActionGroup>
+                      <ActionGroup
+                        title="Media routing"
+                        description={
+                          data.cloudflareTurnAvailable
+                            ? "Applies the next time this account joins in the desktop app."
+                            : "Cloudflare TURN is unavailable on this server."
+                        }
+                      >
+                        <button
+                          disabled={
+                            busy ||
+                            (!data.cloudflareTurnAvailable && !a.cloudflareTurn)
+                          }
+                          onClick={() =>
+                            void act(
+                              a.userId,
+                              a.cloudflareTurn
+                                ? "disable-cloudflare-turn"
+                                : "enable-cloudflare-turn",
+                            )
+                          }
+                        >
+                          {a.cloudflareTurn
+                            ? "Disable Cloudflare relay"
+                            : "Use Cloudflare relay"}
                         </button>
                       </ActionGroup>
                       <ActionGroup title="Remembered logins">

@@ -130,7 +130,10 @@ export async function adminRoutes(
             return reply
               .code(400)
               .send({ error: "Invalid account directory offset." });
-          return accounts.directory(Number(offset));
+          return {
+            ...accounts.directory(Number(offset)),
+            cloudflareTurnAvailable: Boolean(config.cloudflareTurn),
+          };
         },
       );
       scope.get<{ Params: { userId: string } }>(
@@ -155,6 +158,8 @@ export async function adminRoutes(
                 "show-avatar",
                 "revoke-session",
                 "refresh-profile",
+                "enable-cloudflare-turn",
+                "disable-cloudflare-turn",
               ]),
               sessionId: z.uuid().optional(),
             })
@@ -168,6 +173,13 @@ export async function adminRoutes(
             await identities?.refresh(request.params.userId);
             return reply.code(204).send();
           }
+          if (
+            input.data.action === "enable-cloudflare-turn" &&
+            !config.cloudflareTurn
+          )
+            return reply.code(409).send({
+              error: "Cloudflare TURN is not configured on this server.",
+            });
           const changed =
             input.data.action === "revoke-session"
               ? Boolean(

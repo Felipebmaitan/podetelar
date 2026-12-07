@@ -7,13 +7,50 @@ commit=${1:?Expected commit}
 [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
 release=$root/releases/$commit
 [[ $(readlink -f "$root") == "$root" && $(readlink -f "$state") == "$state" ]] || exit 1
+if [[ $# == 1 ]]; then
+  # The legacy SSH receiver can stage reviewed source to upgrade its protocol.
+  # This pass changes only the receiver. A second request activates the release.
+  receiver=$root/cd/receive.py
+  [[ -f "$receiver" && ! -L "$receiver" && -O "$receiver" ]] ||
+    { echo 'Install the updated deployment receiver as its owner before deploying' >&2; exit 1; }
+  temporary=$(mktemp "$receiver.XXXXXX")
+  trap 'rm -f "$temporary"' EXIT
+  cp -- "$release/deploy/production/cd-receive.py" "$temporary"
+  chmod --reference="$receiver" "$temporary"
+  mv -Tf -- "$temporary" "$receiver"
+  echo 'Updated the restricted deployment receiver'
+  exit 0
+fi
+[[ $# == 2 && "$2" == --turn-config-stdin ]] || exit 1
+IFS= read -r turn_mode
+case "$turn_mode" in
+  set)
+    IFS= read -r turn_id
+    IFS= read -r turn_secret
+    [[ "$turn_id" =~ ^[a-f0-9]{32}$ && "$turn_secret" =~ ^[a-f0-9]{64}$ ]] ||
+      { echo 'Invalid Cloudflare TURN deployment credentials' >&2; exit 1; }
+    ;;
+  clear) ;;
+  *) echo 'Invalid Cloudflare TURN deployment mode' >&2; exit 1 ;;
+esac
 [[ -f "$state/data/podetelar.db" && ! -L "$state/data/podetelar.db" ]] || exit 1
 old=$(readlink -f "$root/current")
 [[ "$old" == "$root/releases/"* ]] || exit 1
 compose() { sudo -n docker compose --env-file "$state/.env" --env-file "$state/release.env" -f "$root/current/deploy/production/compose.yaml" "$@"; }
 app=podetelar/app:$commit
 build() { sudo -n env DOCKER_BUILDKIT=0 docker build --memory="$1" --cpu-period=100000 --cpu-quota=100000 "${@:2}"; }
-build 768m -t "$app" "$release"
+require_running_image() {
+  local service=$1 image=$2 running
+  running=$(sudo -n docker inspect --format '{{.Image}}' "podetelar-production-$service-1")
+  [[ "$running" == "$(sudo -n docker image inspect --format '{{.Id}}' "$image")" ]] ||
+    { echo "Active $service image does not match its release tag" >&2; exit 1; }
+}
+if [[ "$old" == "$release" ]]; then
+  # Reapplying credentials must leave the rollback image under its original tag.
+  require_running_image app "$app"
+else
+  build 768m -t "$app" "$release"
+fi
 # Refuse stale download metadata before changing any running service or state.
 sudo -n docker run --rm --network none --read-only \
   --mount "type=bind,source=$state/publisher,target=/publisher,readonly" \
@@ -21,7 +58,9 @@ sudo -n docker run --rm --network none --read-only \
   "import { loadPublisher } from './apps/server/dist/distribution.js'; await loadPublisher('/publisher');"
 sfu_hash=$(cat "$release"/deploy/livekit-usage/{Dockerfile,stats.patch,usage_metrics.go,stream-policy.patch,stream_policy*.go} | sha256sum | cut -c1-40)
 sfu=podetelar/livekit-usage:$sfu_hash
-if ! sudo -n docker image inspect "$sfu" >/dev/null 2>&1; then
+if [[ "$old" == "$release" ]]; then
+  require_running_image livekit "$sfu"
+elif ! sudo -n docker image inspect "$sfu" >/dev/null 2>&1; then
   build 1536m -f "$release/deploy/livekit-usage/Dockerfile" -t "$sfu" "$release"
 fi
 backup=$state/backups/cd-$commit-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM
@@ -68,6 +107,10 @@ if ! grep -q '^prometheus_port:' "$state/livekit.yaml"; then
 fi
 grep -Eq '^prometheus_port: *6789 *$' "$state/livekit.yaml"
 printf 'APP_IMAGE=%s\nLIVEKIT_USAGE_IMAGE=%s\n' "$app" "$sfu" > "$backup/release-next.env"
+if [[ "$turn_mode" == set ]]; then
+  printf 'CLOUDFLARE_TURN_KEY_ID=%s\nCLOUDFLARE_TURN_KEY_SECRET=%s\n' "$turn_id" "$turn_secret" >> "$backup/release-next.env"
+fi
+unset turn_secret turn_id
 atomic_copy "$backup/release-next.env" "$state/release.env"
 activate_link "$release"
 compose up -d --no-deps --wait --wait-timeout 90 livekit app
@@ -100,4 +143,5 @@ cmp "$backup/other-containers.before" "$backup/other-containers.after"
 [[ $(sudo -n docker inspect --format '{{.Config.Image}}' podetelar-production-app-1) == "$app" ]]
 printf '%s\n' "$commit" > "$state/deployed-commit"
 trap - ERR HUP TERM
+printf 'Cloudflare TURN deployment mode applied: %s\n' "$turn_mode"
 echo "Deployed $commit; existing database/traffic, credentials, portable download and unrelated services retained. Backup: $backup"

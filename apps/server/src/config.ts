@@ -10,6 +10,7 @@ export type Config = {
     botToken?: string;
     clientSecret?: string;
   };
+  cloudflareTurn?: { keyId: string; keySecret: string };
   host: string;
   port: number;
   publicUrl: string;
@@ -141,8 +142,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         : {}),
     };
   }
+  const keyId = env.CLOUDFLARE_TURN_KEY_ID;
+  const keySecret = env.CLOUDFLARE_TURN_KEY_SECRET;
+  if (
+    (keyId || keySecret) &&
+    (!/^[a-f0-9]{32}$/.test(keyId ?? "") ||
+      !/^[a-f0-9]{64}$/.test(keySecret ?? ""))
+  )
+    throw new Error(
+      "Set valid CLOUDFLARE_TURN_KEY_ID and CLOUDFLARE_TURN_KEY_SECRET together.",
+    );
   return {
     ...(discord ? { discord } : {}),
+    ...(keyId && keySecret ? { cloudflareTurn: { keyId, keySecret } } : {}),
     host: env.HOST ?? "127.0.0.1",
     port,
     publicUrl: publicUrl.origin,

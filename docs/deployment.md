@@ -56,8 +56,14 @@ disabled. Install `cd-receive.py` at `/opt/podetelar/cd/receive.py` and authoriz
 its public key as `restrict,command="/usr/bin/python3 /opt/podetelar/cd/receive.py"`.
 Use the previously verified server host keys, never an unverified keyscan in CI.
 
-The receiver accepts only `current` (the active SHA) or `deploy <40-character-SHA>` plus a bounded source
-archive. It rejects links/traversal/private state and stages immutable releases.
+The receiver reports the active SHA with `current` and its protocol with
+`capabilities`. The `deploy-turn-v1 <40-character-SHA>` command reads a bounded
+private configuration header followed by the compressed source archive. It
+rejects links, traversal and private state files and stages immutable releases.
+On the first deployment with this protocol, the legacy `deploy` command stages
+the checked source and updates the receiver before the workflow sends secrets.
+If a different account owns `/opt/podetelar/cd/receive.py`, have its owner install
+the reviewed receiver from `deploy/production/cd-receive.py` and rerun Deploy VPS.
 The release script builds before activation, creates an integrity-checked SQLite
 online backup (including committed WAL pages), and preserves the original database
 inode, credentials and publisher manifest. It checks every saved traffic bucket
@@ -276,8 +282,9 @@ and [LiveKit ports](https://docs.livekit.io/transport/self-hosting/ports-firewal
 
 Before rollout, test actual DNS/proxy status, trusted certificates and renewal,
 Discord invitations, native Load/Join/reconnect/revocation, direct bandwidth tests
-and downloads, and forced TURN while UDP is unavailable. Confirm selected media
-candidates reach the VPS and Cloudflare carries no media/bulk probe traffic.
+and downloads, and forced TURN while UDP is unavailable. Confirm the ordinary
+Cloudflare website proxy carries no media or bulk probe traffic. To relay media
+for specific accounts, see [Cloudflare relay setup](network.md#cloudflare-relay-for-a-discord-account).
 Local tests establish routing and authority, not production TLS, CDN behavior or
 restrictive-network qualification. Apply DNS and proxy configuration explicitly as part of rollout.
 

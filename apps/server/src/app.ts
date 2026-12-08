@@ -609,6 +609,17 @@ export async function buildApp(
                   "Cloudflare TURN credentials unavailable, using automatic media routing",
                 );
               cloudflareTurn = servers ?? undefined;
+              if (cloudflareTurn)
+                try {
+                  usage.uploadQuality.noteCloudflareOffer(
+                    participantId,
+                    rooms.time(),
+                  );
+                } catch {
+                  request.log.warn(
+                    "Could not record Cloudflare routing preference for upload quality",
+                  );
+                }
             }
           }
         }

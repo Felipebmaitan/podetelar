@@ -8,6 +8,7 @@ import { AdminRooms } from "./AdminRooms";
 import { AdminProfiles } from "./AdminProfiles";
 import { AdminDiscord, discordViews, type DiscordView } from "./AdminDiscord";
 import { AdminStreamPolicy } from "./AdminStreamPolicy";
+import { AdminUploadQuality } from "./AdminUploadQuality";
 import { BrandMark } from "./BrandMark";
 
 const periods: Period[] = [
@@ -695,6 +696,7 @@ function Dashboard({ onExpired }: { onExpired: () => void }) {
               </nav>
             )}
           </section>
+          <AdminUploadQuality onExpired={onExpired} />
           <footer className="admin-footer">
             <p>Usage history is kept for {data.retentionDays} days.</p>
             {data.lastSampleAt && (

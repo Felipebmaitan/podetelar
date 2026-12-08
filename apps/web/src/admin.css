@@ -1481,3 +1481,21 @@
     font: inherit;
   }
 }
+.admin-quality-table {
+  overflow-x: auto;
+}
+
+.admin-quality-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-quality-table th,
+.admin-quality-table td {
+  padding: 0.55rem;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}

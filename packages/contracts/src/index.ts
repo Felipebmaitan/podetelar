@@ -191,6 +191,25 @@ export type UsagePoint = {
   uploadedBytes: number;
   downloadedBytes: number;
 };
+export type UploadRoute = "udp" | "tcp" | "turn" | "unknown";
+export type UploadQualityRow = {
+  deviceKey: string;
+  displayName: string;
+  route: UploadRoute;
+  cloudflareOffered: boolean;
+  windows: number;
+  observedMs: number;
+  uploadedBytes: number;
+  lossFraction: number;
+  highLossWindows: number;
+  rttMs: number | null;
+  jitterMs: number | null;
+};
+export type UploadQualityReport = {
+  days: number;
+  rows: UploadQualityRow[];
+  truncated: boolean;
+};
 export type UsageReport = {
   from: number;
   to: number;

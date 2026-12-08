@@ -45,7 +45,8 @@ export function AdminUploadQuality({ onExpired }: { onExpired: () => void }) {
         <>
           <p className="admin-notice">
             Last 7 days. The route is the selected upload transport. Cloudflare
-            offered means the app received relay credentials.
+            offered means the app received relay credentials. The history
+            samples active RTP windows and can miss periods with no packets.
           </p>
           {error ? (
             <p role="alert">Could not load upload quality.</p>
@@ -65,7 +66,7 @@ export function AdminUploadQuality({ onExpired }: { onExpired: () => void }) {
                     <th scope="col">Sampled upload</th>
                     <th scope="col">Packet loss</th>
                     <th scope="col">Samples with 2%+ loss</th>
-                    <th scope="col">Average peak RTT</th>
+                    <th scope="col">Average publisher ICE RTT</th>
                     <th scope="col">Average peak jitter</th>
                   </tr>
                 </thead>
@@ -79,7 +80,10 @@ export function AdminUploadQuality({ onExpired }: { onExpired: () => void }) {
                       </th>
                       <td>{routeLabels[row.route]}</td>
                       <td>{row.cloudflareOffered ? "Yes" : "—"}</td>
-                      <td>{row.windows.toLocaleString()}</td>
+                      <td>
+                        {row.windows.toLocaleString()} ·{" "}
+                        {Math.round(row.observedMs / 1000).toLocaleString()} s
+                      </td>
                       <td>{dataSize(row.uploadedBytes)}</td>
                       <td>{(100 * row.lossFraction).toFixed(2)}%</td>
                       <td>{row.highLossWindows.toLocaleString()}</td>

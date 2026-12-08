@@ -85,6 +85,7 @@ export class UploadQuality {
       CREATE TABLE IF NOT EXISTS upload_quality_cloudflare_offers (
         participant TEXT PRIMARY KEY, offered INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS upload_quality_participant ON upload_quality_windows(participant);
     `);
   }
 
@@ -156,7 +157,7 @@ export class UploadQuality {
         route, cloudflare_offered AS cloudflareOffered, COUNT(*) AS windows,
         SUM(bytes) AS uploadedBytes,
         SUM(duration) AS observedMs, SUM(lost)*1.0/SUM(packets) AS lossFraction,
-        SUM(lost*1.0 >= 0.02*packets) AS highLossWindows,
+        SUM(lost*50 >= packets) AS highLossWindows,
         AVG(rtt) AS rttMs, AVG(jitter)/1000.0 AS jitterMs
       FROM recent GROUP BY deviceKey, route, cloudflare_offered
       ORDER BY MAX(observed) DESC, deviceKey, route, cloudflare_offered LIMIT 201

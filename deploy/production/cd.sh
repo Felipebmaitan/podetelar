@@ -122,7 +122,9 @@ for (let attempt = 0; attempt < 15; attempt++) {
   try {
     await client.listRooms();
     const response = await fetch('http://livekit:6789/metrics', {signal: AbortSignal.timeout(3000)});
-    ready = response.ok && /^podetelar_usage_enabled 1\s*$/m.test(await response.text());
+    const metrics = await response.text();
+    ready = response.ok && /^podetelar_usage_enabled 1\s*$/m.test(metrics)
+      && /^podetelar_screen_upload_quality_enabled 1\s*$/m.test(metrics);
     if (ready) break;
   } catch { /* Bounded first-start readiness, without logging media authority. */ }
   await new Promise(resolve => setTimeout(resolve, 2000));

@@ -57,17 +57,19 @@ screen uploads by the SFU’s selected UDP, TCP, TURN, or unknown transport. The
 Cloudflare column records whether the session was offered Cloudflare credentials.
 A TURN sample can come from a different relay if the client fell back.
 
-The SFU supplies packet loss, received video bytes, peak RTT, and peak jitter
-for active screen upload windows. The app saves at most one window per session
-and route every 30 seconds for 14 days. The report shows the last 7 days by
-default and counts sampled windows with at least 2% packet loss. Samples link to
+The SFU supplies packet loss, received video bytes, publisher ICE RTT, and peak
+jitter for active screen upload windows. A window spanning an ICE route change
+is grouped under Unknown. The app saves at most one window per session and
+route every 30 seconds for 14 days. The report shows the last 7 days by default
+and counts sampled windows with at least 2% packet loss. Samples link to
 the existing PC usage identity. The collector keeps candidate addresses, raw
 WebRTC reports, and media out of storage. This server feature works with
 existing desktop releases.
 
 Compare sessions from the same PC at similar stream settings with the relay
-enabled and disabled. The report describes the publisher-to-SFU path. Viewer
-freezes also depend on the viewer’s connection and device. For quota use,
+enabled and disabled. The report describes the publisher-to-SFU path. The
+sampling can miss periods with no packets. Viewer freezes also depend on the
+viewer’s connection and device. For quota use,
 Cloudflare reports relay-client egress in
 [TURN analytics](https://developers.cloudflare.com/realtime/turn/analytics/).
 

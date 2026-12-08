@@ -219,12 +219,15 @@ export class Usage {
         this.db
           .prepare("DELETE FROM usage_coverage WHERE minute < ?")
           .run(at - RETENTION);
+        this.uploadQuality.prune(at);
         this.db
           .prepare(
-            "DELETE FROM usage_users WHERE id NOT IN (SELECT DISTINCT user FROM usage_minutes) AND id NOT IN (SELECT participant_id FROM sessions WHERE expires_at > ?)",
+            `DELETE FROM usage_users
+              WHERE id NOT IN (SELECT DISTINCT user FROM usage_minutes)
+              AND id NOT IN (SELECT participant_id FROM sessions WHERE expires_at > ?)
+              AND NOT EXISTS (SELECT 1 FROM upload_quality_windows WHERE participant=usage_users.id)`,
           )
           .run(at);
-        this.uploadQuality.prune(at);
         this.prunedAt = at;
       }
       this.db.exec("COMMIT");

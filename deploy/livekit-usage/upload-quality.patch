@@ -1,12 +1,12 @@
 diff --git a/pkg/rtc/mediatrack.go b/pkg/rtc/mediatrack.go
-index 1a38a88..d3bd4e0 100644
+index 1a38a88..5da6cb8 100644
 --- a/pkg/rtc/mediatrack.go
 +++ b/pkg/rtc/mediatrack.go
 @@ -86,6 +86,7 @@ type MediaTrackParams struct {
  	AudioConfig                      sfu.AudioConfig
  	VideoConfig                      config.VideoConfig
  	TelemetryListener                func() types.ParticipantTelemetryListener
-+	UploadConnectionType             func() types.ICEConnectionType
++	UploadConnection                 func() (string, uint32, int64)
  	Logger                           logger.Logger
  	Reporter                         roomobs.TrackReporter
  	SimTracks                        map[uint32]interceptor.SimulcastTrackInfo
@@ -16,55 +16,108 @@ index 1a38a88..d3bd4e0 100644
  			if priority == 0 || t.regressionTargetCodecReceived.Load() {
 -				t.params.TelemetryListener().OnTrackStats(statsKey, stat)
 +				key := statsKey
-+				if ti.Type == livekit.TrackType_VIDEO && ti.Source == livekit.TrackSource_SCREEN_SHARE && t.params.UploadConnectionType != nil {
-+					key = key.WithUploadRoute(t.params.UploadConnectionType().String())
++				if ti.Type == livekit.TrackType_VIDEO && ti.Source == livekit.TrackSource_SCREEN_SHARE && t.params.UploadConnection != nil {
++					key = key.WithUploadConnection(t.params.UploadConnection())
 +				}
 +				t.params.TelemetryListener().OnTrackStats(key, stat)
  
  				if cs, ok := telemetry.CondenseStat(stat); ok {
  					t.params.Reporter.Tx(func(tx roomobs.TrackTx) {
 diff --git a/pkg/rtc/participant.go b/pkg/rtc/participant.go
-index 46b95dc..75189ae 100644
+index 46b95dc..7bf8293 100644
 --- a/pkg/rtc/participant.go
 +++ b/pkg/rtc/participant.go
 @@ -3711,6 +3711,7 @@ func (p *ParticipantImpl) addMediaTrack(signalCid string, ti *livekit.TrackInfo)
  		AudioConfig:            p.params.AudioConfig,
  		VideoConfig:            p.params.VideoConfig,
  		TelemetryListener:      p.GetTelemetryListener,
-+		UploadConnectionType:   p.TransportManager.publisher.GetICEConnectionType,
++		UploadConnection:       p.TransportManager.publisher.uploadConnection,
  		Logger:                 LoggerWithTrack(p.pubLogger, livekit.TrackID(ti.Sid), false),
  		Reporter:               p.params.Reporter.WithTrack(ti.Sid),
  		SubscriberConfig:       p.params.Config.Subscriber,
+diff --git a/pkg/rtc/transport.go b/pkg/rtc/transport.go
+index 1632ea5..448b6ab 100644
+--- a/pkg/rtc/transport.go
++++ b/pkg/rtc/transport.go
+@@ -281,6 +281,7 @@ type PCTransport struct {
+ 
+ 	connectionDetails      *types.ICEConnectionDetails
+ 	selectedPair           atomic.Pointer[webrtc.ICECandidatePair]
++	selectedPairChangedAt  atomic.Int64
+ 	mayFailedICEStats      []iceCandidatePairStats
+ 	mayFailedICEStatsTimer *time.Timer
+ 
+@@ -659,6 +660,7 @@ func (t *PCTransport) createPeerConnection() (cc.BandwidthEstimator, error) {
+ 		return bwe, ErrNoICETransport
+ 	}
+ 	t.iceTransport.OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
++		t.selectedPairChangedAt.Store(0)
+ 		t.params.Logger.Debugw("selected ICE candidate pair changed", "pair", wrappedICECandidatePairLogger{pair})
+ 		t.connectionDetails.SetSelectedPair(pair)
+ 		existingPair := t.selectedPair.Load()
+@@ -669,6 +671,7 @@ func (t *PCTransport) createPeerConnection() (cc.BandwidthEstimator, error) {
+ 				"newPair", wrappedICECandidatePairLogger{pair})
+ 		}
+ 		t.selectedPair.Store(pair)
++		t.selectedPairChangedAt.Store(time.Now().UnixNano())
+ 	})
+ 
+ 	t.me = me
+@@ -1464,6 +1467,20 @@ func (t *PCTransport) GetRTT() (float64, bool) {
+ 	return scps.CurrentRoundTripTime, true
+ }
+ 
++func (t *PCTransport) uploadConnection() (string, uint32, int64) {
++	stableSince := t.selectedPairChangedAt.Load()
++	route := t.GetICEConnectionType()
++	rtt, measured := t.GetRTT()
++	if stableSince == 0 || stableSince != t.selectedPairChangedAt.Load() || route == types.ICEConnectionTypeUnknown {
++		return "unknown", 0, 0
++	}
++	var rttMs uint32
++	if measured && rtt > 0 && rtt <= 60 {
++		rttMs = uint32(rtt*1000 + 0.5)
++	}
++	return route.String(), rttMs, stableSince
++}
++
+ func (t *PCTransport) IsEstablished() bool {
+ 	return t.pc.ConnectionState() != webrtc.PeerConnectionStateNew
+ }
 diff --git a/pkg/telemetry/stats.go b/pkg/telemetry/stats.go
-index 77c6b97..414da09 100644
+index 77c6b97..fb7c0a2 100644
 --- a/pkg/telemetry/stats.go
 +++ b/pkg/telemetry/stats.go
-@@ -27,6 +27,7 @@ type StatsKey struct {
+@@ -27,6 +27,9 @@ type StatsKey struct {
  	trackSource   livekit.TrackSource
  	trackType     livekit.TrackType
  	track         bool
 +	uploadRoute   string
++	uploadRTT     uint32
++	uploadSince   int64
  }
  
  func StatsKeyForTrack(
-@@ -66,6 +67,11 @@ func (s StatsKey) StreamType() livekit.StreamType {
+@@ -66,6 +69,13 @@ func (s StatsKey) StreamType() livekit.StreamType {
  	return s.streamType
  }
  
-+func (s StatsKey) WithUploadRoute(route string) StatsKey {
++func (s StatsKey) WithUploadConnection(route string, rttMs uint32, stableSince int64) StatsKey {
 +	s.uploadRoute = route
++	s.uploadRTT = rttMs
++	s.uploadSince = stableSince
 +	return s
 +}
 +
  func (t *telemetryService) TrackStats(roomID livekit.RoomID, roomName livekit.RoomName, key StatsKey, stat *livekit.AnalyticsStat) {
  	t.enqueue(func() {
  		direction := prometheus.Incoming
-@@ -113,6 +119,9 @@ func (t *telemetryService) TrackStats(roomID livekit.RoomID, roomName livekit.Ro
+@@ -113,6 +123,9 @@ func (t *telemetryService) TrackStats(roomID livekit.RoomID, roomName livekit.Ro
  
  		if worker, ok := t.getWorker(roomID, key.participantID); ok {
  			recordParticipantUsage(string(roomName), string(worker.participantIdentity), string(direction), bytes+retransmitBytes)
 +			if key.uploadRoute != "" {
-+				recordUploadQuality(string(roomName), string(worker.participantIdentity), key.uploadRoute, stat)
++				recordUploadQuality(string(roomName), string(worker.participantIdentity), key.uploadRoute, key.uploadRTT, key.uploadSince, stat)
 +			}
  			worker.OnTrackStat(key.trackID, key.streamType, stat)
  		}

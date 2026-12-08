@@ -8,6 +8,10 @@ import {
 } from "@podetelar/contracts";
 import { Rooms, secretsEqual } from "./rooms.js";
 import type { Usage } from "./usage.js";
+import {
+  UPLOAD_QUALITY_DEFAULT_DAYS,
+  UPLOAD_QUALITY_RETENTION_DAYS,
+} from "./upload-quality.js";
 import type { Access } from "./access.js";
 import type { RoomLifecycle } from "./room-lifecycle.js";
 import type { GuestProfiles } from "./profiles.js";
@@ -522,6 +526,23 @@ export async function adminRoutes(
       return reply
         .type("application/json; charset=utf-8")
         .send(usage.reportJson(from, to, page));
+    },
+  );
+  app.get<{ Querystring: { days?: string } }>(
+    "/api/admin/upload-quality",
+    async (request, reply) => {
+      if (!authenticated(request))
+        return reply.code(401).send({ error: "Sign in as administrator." });
+      const days = Number(request.query.days ?? UPLOAD_QUALITY_DEFAULT_DAYS);
+      if (
+        !Number.isInteger(days) ||
+        days < 1 ||
+        days > UPLOAD_QUALITY_RETENTION_DAYS
+      )
+        return reply
+          .code(400)
+          .send({ error: "Choose a period from 1 to 14 days." });
+      return usage.uploadQuality.report(days, now());
     },
   );
 }

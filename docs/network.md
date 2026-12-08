@@ -50,6 +50,27 @@ uses a relay and verify the allocation in Cloudflare Realtime analytics. Unset
 the preference and rejoin to compare playback, loss and RTT from the affected
 network. A connected room alone may indicate successful fallback.
 
+## Screen upload quality history
+
+The administrator **Usage → Screen upload quality** section compares each PC’s
+screen uploads by the SFU’s selected UDP, TCP, TURN, or unknown transport. The
+Cloudflare column records whether the session was offered Cloudflare credentials.
+A TURN sample can come from a different relay if the client fell back.
+
+The SFU supplies packet loss, received video bytes, peak RTT, and peak jitter
+for active screen upload windows. The app saves at most one window per session
+and route every 30 seconds for 14 days. The report shows the last 7 days by
+default and counts sampled windows with at least 2% packet loss. Samples link to
+the existing PC usage identity. The collector keeps candidate addresses, raw
+WebRTC reports, and media out of storage. This server feature works with
+existing desktop releases.
+
+Compare sessions from the same PC at similar stream settings with the relay
+enabled and disabled. The report describes the publisher-to-SFU path. Viewer
+freezes also depend on the viewer’s connection and device. For quota use,
+Cloudflare reports relay-client egress in
+[TURN analytics](https://developers.cloudflare.com/realtime/turn/analytics/).
+
 ## Linux qualification overlay
 
 LiveKit v1.13.11 advertises its embedded TLS relay on **443**, irrespective of its configured listener port. A shared host needing another port can use its supported external TURN configuration. PodeTelar pins official Coturn **4.18.0-r0** by digest. This keeps the existing HTTPS listener separate; a network allowing only 443 still needs a suitable dedicated TURN address on 443. A UDP-blocked test does not certify that stricter network.

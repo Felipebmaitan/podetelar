@@ -56,7 +56,7 @@ sudo -n docker run --rm --network none --read-only \
   --mount "type=bind,source=$state/publisher,target=/publisher,readonly" \
   "$app" node --input-type=module -e \
   "import { loadPublisher } from './apps/server/dist/distribution.js'; await loadPublisher('/publisher');"
-sfu_hash=$(cat "$release"/deploy/livekit-usage/{Dockerfile,stats.patch,usage_metrics.go,stream-policy.patch,stream_policy*.go} | sha256sum | cut -c1-40)
+sfu_hash=$(cat "$release"/deploy/livekit-usage/{Dockerfile,stats.patch,usage_metrics.go,stream-policy.patch,stream_policy*.go,upload-quality.patch,upload_quality*.go} | sha256sum | cut -c1-40)
 sfu=podetelar/livekit-usage:$sfu_hash
 if [[ "$old" == "$release" ]]; then
   require_running_image livekit "$sfu"

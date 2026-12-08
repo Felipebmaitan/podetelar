@@ -36,7 +36,7 @@ index 46b95dc..7bf8293 100644
  		Reporter:               p.params.Reporter.WithTrack(ti.Sid),
  		SubscriberConfig:       p.params.Config.Subscriber,
 diff --git a/pkg/rtc/transport.go b/pkg/rtc/transport.go
-index 1632ea5..448b6ab 100644
+index 1632ea5..9177bad 100644
 --- a/pkg/rtc/transport.go
 +++ b/pkg/rtc/transport.go
 @@ -281,6 +281,7 @@ type PCTransport struct {
@@ -63,19 +63,33 @@ index 1632ea5..448b6ab 100644
  	})
  
  	t.me = me
-@@ -1464,6 +1467,20 @@ func (t *PCTransport) GetRTT() (float64, bool) {
+@@ -1464,6 +1467,34 @@ func (t *PCTransport) GetRTT() (float64, bool) {
  	return scps.CurrentRoundTripTime, true
  }
  
 +func (t *PCTransport) uploadConnection() (string, uint32, int64) {
 +	stableSince := t.selectedPairChangedAt.Load()
++	pair := t.selectedPair.Load()
++	if stableSince == 0 || pair == nil || pair.Local == nil || pair.Remote == nil {
++		return "unknown", 0, 0
++	}
++	// Pion can select a new pair before the callback updates our route type.
++	// Use the RTT only when it belongs to the pair observed by that callback.
++	stats, measured := t.iceTransport.GetSelectedCandidatePairStats()
++	if !measured {
++		return "unknown", 0, 0
++	}
++	local, localErr := pair.Local.ToICE()
++	remote, remoteErr := pair.Remote.ToICE()
++	if localErr != nil || remoteErr != nil || local.ID() != stats.LocalCandidateID || remote.ID() != stats.RemoteCandidateID {
++		return "unknown", 0, 0
++	}
 +	route := t.GetICEConnectionType()
-+	rtt, measured := t.GetRTT()
-+	if stableSince == 0 || stableSince != t.selectedPairChangedAt.Load() || route == types.ICEConnectionTypeUnknown {
++	if stableSince != t.selectedPairChangedAt.Load() || pair != t.selectedPair.Load() || route == types.ICEConnectionTypeUnknown {
 +		return "unknown", 0, 0
 +	}
 +	var rttMs uint32
-+	if measured && rtt > 0 && rtt <= 60 {
++	if rtt := stats.CurrentRoundTripTime; rtt > 0 && rtt <= 60 {
 +		rttMs = uint32(rtt*1000 + 0.5)
 +	}
 +	return route.String(), rttMs, stableSince

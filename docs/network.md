@@ -73,6 +73,26 @@ viewer’s connection and device. For quota use,
 Cloudflare reports relay-client egress in
 [TURN analytics](https://developers.cloudflare.com/realtime/turn/analytics/).
 
+## Viewer playback quality history
+
+Updated desktop clients send an aggregate about every 15 seconds while
+subscribed to a screen or camera. The diagnostics panel can stay closed.
+The administrator Usage page shows the last seven days by viewer and
+publisher PC, stream kind, and sampled route. The server retains the windows
+for 14 days. Samples include playback freezes, freeze time, dropped and decoded
+frames, packet loss, jitter, jitter-buffer delay, and selected viewer ICE RTT.
+The publisher route describes overlapping screen upload samples. Multiple
+route labels or a lack of matching upload samples appear as Unknown.
+
+WebRTC reports completed freezes after frames resume. Rates describe the
+reported playback windows and can miss short watches or outages that end the
+subscription. SDK dropped frames describe the WebRTC receiver. They do not
+include frames overwritten in PodeTelar’s presentation queue. Compare the same
+PCs with similar settings and viewer routes.
+The collection sends window totals and a route label, with no media,
+addresses, raw RTC reports, or credentials in the sample. Older clients
+continue to watch normally and do not supply these windows.
+
 ## Linux qualification overlay
 
 LiveKit v1.13.11 advertises its embedded TLS relay on **443**, irrespective of its configured listener port. A shared host needing another port can use its supported external TURN configuration. PodeTelar pins official Coturn **4.18.0-r0** by digest. This keeps the existing HTTPS listener separate; a network allowing only 443 still needs a suitable dedicated TURN address on 443. A UDP-blocked test does not certify that stricter network.

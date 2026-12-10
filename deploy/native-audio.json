@@ -2,5 +2,6 @@
   "version": "0.4.0",
   "url": "https://static.crates.io/crates/libwebrtc/libwebrtc-0.4.0.crate",
   "sha256": "65444d0d6a96c9574bfaefb49829ef8cb112d611d77e888cf4e0081486084e8f",
-  "treeSha256": "9454fd35f8f48796f7a611da68fdc96c1e2b8210038a801c9872b21caf0bd464"
+  "previousTreeSha256": "9454fd35f8f48796f7a611da68fdc96c1e2b8210038a801c9872b21caf0bd464",
+  "treeSha256": "6c28e73ee2c8d597f68efcc17a874679a793b1d6547d666314dc447c33446738"
 }

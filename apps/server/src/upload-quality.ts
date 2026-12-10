@@ -86,6 +86,7 @@ export class UploadQuality {
         participant TEXT PRIMARY KEY, offered INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS upload_quality_participant ON upload_quality_windows(participant);
+      CREATE INDEX IF NOT EXISTS upload_quality_participant_observed ON upload_quality_windows(participant, observed);
     `);
   }
 

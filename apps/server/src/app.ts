@@ -258,7 +258,13 @@ export async function buildApp(
     accounts,
   );
   appLinkRoutes(app, config, rooms, directory, options.now);
-  streamDiagnosticsRoutes(app, rooms, directory, options.now);
+  streamDiagnosticsRoutes(
+    app,
+    rooms,
+    directory,
+    usage.viewerQuality,
+    options.now,
+  );
   app.get("/api/diagnostics", async (request, reply) => {
     if (!administrator(request, config))
       return reply.code(401).send({ error: "Server access key required." });

@@ -92,7 +92,7 @@ async function fixture(t: TestContext) {
   };
   const url = `/api/rooms/${owner.room}/stream-diagnostics/${owner.owner}/TR_screen`;
   const request = (
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     cookie = owner.cookie,
     payload?: unknown,
     path = url,
@@ -148,6 +148,85 @@ test("diagnostic endpoints deny anonymous, wrong owner, unwatched and cross-room
   });
   const cookie = String(other.headers["set-cookie"]).split(";")[0]!;
   assert.equal((await f.request("POST", cookie)).statusCode, 401);
+});
+test("viewer playback history requires an admitted viewer, deduplicates windows and leaves live diagnostic demand off", async (t) => {
+  const f = await fixture(t);
+  const viewer = await f.viewer();
+  const sample = {
+    sample_id: "11111111111111111111111111111111",
+    window_ms: 15_000,
+    received_bytes: 760_000,
+    packets_received: 150_000,
+    packets_lost: 5,
+    decoded_frames: 240,
+    dropped_frames: 2,
+    freezes: 1,
+    freeze_ms: 750,
+    jitter_ms: 1.3,
+    buffer_ms: 2.1,
+    rtt_ms: null,
+    viewer_route: "udp",
+  };
+  const reportUrl = "/api/admin/viewer-quality";
+  assert.equal((await f.app.inject(reportUrl)).statusCode, 401);
+  assert.equal((await f.request("PATCH", "", sample)).statusCode, 401);
+  assert.equal(
+    (await f.request("PATCH", f.owner.cookie, sample)).statusCode,
+    403,
+  );
+  assert.equal(
+    (
+      await f.request("PATCH", viewer.cookie, {
+        ...sample,
+        address: "unexpected",
+      })
+    ).statusCode,
+    400,
+  );
+  assert.equal(
+    (await f.request("PATCH", viewer.cookie, sample)).statusCode,
+    204,
+  );
+  assert.equal(
+    (await f.request("PATCH", viewer.cookie, sample)).statusCode,
+    204,
+  );
+  assert.equal((await f.request("GET")).json().demand, 0);
+  f.advance(15_000);
+  assert.equal(
+    (await f.request("PATCH", viewer.cookie, sample)).statusCode,
+    204,
+  );
+  const fresh = { ...sample, sample_id: "22222222222222222222222222222222" };
+  assert.equal(
+    (await f.request("PATCH", viewer.cookie, fresh)).statusCode,
+    204,
+  );
+  f.media.participants.get(viewer.id)!.attributes = {};
+  f.advance(15_000);
+  assert.equal(
+    (await f.request("PATCH", viewer.cookie, sample)).statusCode,
+    403,
+  );
+  const login = await f.app.inject({
+    method: "POST",
+    url: "/api/admin/login",
+    headers: { origin: ORIGIN },
+    payload: { password: ADMIN },
+  });
+  assert.equal(login.statusCode, 200);
+  const cookie = String(login.headers["set-cookie"]).split(";")[0]!;
+  const report = await f.app.inject({ url: reportUrl, headers: { cookie } });
+  assert.equal(report.statusCode, 200);
+  const { rows } = report.json();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].windows, 2);
+  assert.equal(rows[0].observedMs, 30_000);
+  assert.equal(rows[0].freezeMs, 1500);
+  assert.equal(rows[0].droppedFrames, 4);
+  assert.equal(rows[0].viewerRoute, "udp");
+  assert.equal(rows[0].publisherRoute, "unknown");
+  assert.equal(rows[0].lossFraction, 5 / 150_005);
 });
 
 test("camera and screen diagnostics have independent watch authority and demand", async (t) => {

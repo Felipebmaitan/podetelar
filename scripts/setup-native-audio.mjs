@@ -35,7 +35,24 @@ const tree = (directory) => {
 };
 const base = join(root, ".local/native-sdk");
 const destination = join(base, "libwebrtc-0.4.0-smooth-playback");
+function patchFreezeDuration(directory) {
+  const file = join(directory, "src/stats.rs");
+  const source = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+  const marker = "        pub total_freeze_duration: f64,";
+  if (source.split(marker).length !== 2)
+    throw Error("WebRTC freeze-duration field changed.");
+  writeFileSync(
+    file,
+    source.replace(
+      marker,
+      '        #[serde(rename = "totalFreezesDuration", alias = "totalFreezeDuration")]\n' +
+        marker,
+    ),
+  );
+}
 if (existsSync(destination)) {
+  if (tree(destination) === pin.previousTreeSha256)
+    patchFreezeDuration(destination);
   if (tree(destination) !== pin.treeSha256)
     throw Error("Generated audio SDK differs from its pin.");
 } else {
@@ -125,6 +142,7 @@ if (existsSync(destination)) {
 `,
     ),
   );
+  patchFreezeDuration(source);
   const actual = tree(source);
   if (actual !== pin.treeSha256)
     throw Error(`Audio SDK patched tree mismatch: ${actual}`);

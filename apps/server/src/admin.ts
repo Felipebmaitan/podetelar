@@ -545,4 +545,9 @@ export async function adminRoutes(
       return usage.uploadQuality.report(days, now());
     },
   );
+  app.get("/api/admin/viewer-quality", async (request, reply) => {
+    if (!authenticated(request))
+      return reply.code(401).send({ error: "Sign in as administrator." });
+    return usage.viewerQuality.report(now());
+  });
 }

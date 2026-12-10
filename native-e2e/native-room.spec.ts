@@ -118,6 +118,170 @@ for (const codec of ["h265", "h264"] as const) {
   });
 }
 
+test("screen video and audio upload only while someone watches, with previews throughout", async ({
+  request,
+  baseURL,
+}, testInfo) => {
+  const created = await createTestRoom(request, baseURL!, "On-demand screen");
+  expect(created.status()).toBe(201);
+  const { invitationUrl } = await created.json();
+  const tones = toneFixtures(testInfo.outputPath("tones"));
+  const displayName = "On-demand publisher";
+  const sender = nativeRequest("--publish-fixture", {
+    invitationUrl,
+    displayName,
+    codec: "h264",
+    seconds: 86,
+    sampleRates: true,
+    quality,
+    audio: { mode: "application", application: tones.application },
+  });
+  const receivers: ReturnType<typeof nativeRequest>[] = [];
+  let restartTone: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await sender.reported;
+    tones.game();
+    // Each tone fixture has a bounded lifetime. Make fresh audio available for rewatch.
+    restartTone = setTimeout(() => tones.game(), 65_000);
+    const watch = (seconds: number, schedule: [number, boolean][]) => {
+      const receiver = nativeRequest("--watch-fixture", {
+        invitationUrl,
+        seconds,
+        previewOnly: true,
+        waitForPreview: true,
+        watchSchedule: schedule.map(([second, enabled]) => ({
+          second,
+          enabled,
+          displayName,
+        })),
+      });
+      receivers.push(receiver);
+      return receiver.result as Promise<Received>;
+    };
+    type SendSample = {
+      timeMs: number;
+      encodedFrames: number;
+      videoBytes: number;
+      audioBytes: number;
+      previewCaptures: number;
+    };
+    const [sent, first, last] = await Promise.all([
+      sender.result as Promise<Sent & { sendSamples: SendSample[] }>,
+      watch(81, [
+        [7, true],
+        [14, false],
+        [71, true],
+      ]),
+      watch(34, [
+        [10, true],
+        [22, false],
+        [28, true],
+      ]),
+    ]);
+    await testInfo.attach("on-demand-media", {
+      body: JSON.stringify({ sent, first, last }),
+      contentType: "application/json",
+    });
+    const publisherSamples = (start: number, end: number) => {
+      const samples = sent.sendSamples.filter(
+        ({ timeMs }) => timeMs >= start && timeMs < end,
+      );
+      expect(samples.length).toBeGreaterThan(1);
+      return samples;
+    };
+    const before = publisherSamples(
+      first.startedAtMs + 1000,
+      first.startedAtMs + 7000,
+    );
+    for (const sample of before) {
+      expect(sample).toMatchObject({
+        encodedFrames: 0,
+        videoBytes: 0,
+        audioBytes: 0,
+        previewCaptures: 1,
+      });
+    }
+
+    const whileLastWatches = publisherSamples(
+      Math.max(first.startedAtMs + 16000, last.startedAtMs + 12000),
+      last.startedAtMs + 22000,
+    );
+    const grew = (samples: SendSample[]) => {
+      for (const key of [
+        "encodedFrames",
+        "videoBytes",
+        "audioBytes",
+      ] as const) {
+        expect(samples.at(-1)![key]).toBeGreaterThan(samples[0]![key]);
+      }
+    };
+    grew(whileLastWatches);
+
+    const stayedIdle = (samples: SendSample[]) => {
+      for (const key of [
+        "encodedFrames",
+        "videoBytes",
+        "audioBytes",
+      ] as const) {
+        expect(
+          samples.every((sample) => sample[key] === samples[0]![key]),
+        ).toBe(true);
+      }
+    };
+    stayedIdle(
+      publisherSamples(last.startedAtMs + 25000, last.startedAtMs + 28000),
+    );
+    grew(publisherSamples(last.startedAtMs + 30000, last.startedAtMs + 34000));
+    const idle = publisherSamples(
+      last.startedAtMs + 39000,
+      first.startedAtMs + 71000,
+    );
+    stayedIdle(idle);
+    expect(idle[0]!.previewCaptures).toBe(1);
+    expect(idle.at(-1)!.previewCaptures).toBe(2);
+    grew(
+      publisherSamples(first.startedAtMs + 74000, first.startedAtMs + 80000),
+    );
+    expect(sent.previewUploads).toBe(2);
+    expect(sent.finalSid).toBe(sent.initialSid);
+    expect(first.previewBeforeWatching).toBe(true);
+    expect(
+      first.samples.some(
+        ({ second, streams }) =>
+          second >= 65 &&
+          second < 71 &&
+          streams.some(
+            (stream) => !stream.watching && stream.pictureSize?.[0] === 960,
+          ),
+      ),
+    ).toBe(true);
+    for (const [viewer, start, end] of [
+      [first, 7, 14],
+      [last, 16, 22],
+      [first, 71, 81],
+    ] as const) {
+      expect(
+        viewer.samples.some(
+          ({ second, streams }) =>
+            second >= start &&
+            second < end &&
+            streams.some(
+              (stream) =>
+                stream.watching &&
+                stream.frames > 5 &&
+                stream.audio.tones[0]! > 0.005,
+            ),
+        ),
+      ).toBe(true);
+    }
+  } finally {
+    sender.child.kill();
+    for (const receiver of receivers) receiver.child.kill();
+    clearTimeout(restartTone);
+    tones.stop();
+  }
+});
+
 test("an H.264-only watcher triggers publication fallback and keeps watching", async ({
   request,
   baseURL,

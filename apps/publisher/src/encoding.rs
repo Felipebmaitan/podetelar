@@ -113,6 +113,8 @@ pub struct Encoding {
     epoch_us: i64,
     capture: Source,
     preview_sink: AppSink,
+    screen_demand: Option<Arc<AtomicBool>>,
+    raw_frame_seen: Arc<AtomicBool>,
     previews: Latest,
     pub camera_feed: Option<Arc<CameraFeed>>,
     rate: RateControl,
@@ -177,7 +179,15 @@ impl Encoding {
         stop: &AtomicBool,
         rate: RateControl,
     ) -> Result<Self> {
-        Self::start_with_preview(source, encoder, mode, stop, rate, preview::Capture::new())
+        Self::start_with_preview(
+            source,
+            encoder,
+            mode,
+            stop,
+            rate,
+            preview::Capture::new(),
+            None,
+        )
     }
     pub fn start_with_preview(
         source: &Source,
@@ -186,6 +196,7 @@ impl Encoding {
         stop: &AtomicBool,
         rate: RateControl,
         preview: preview::Capture,
+        screen_demand: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         ensure!(!stop.load(Ordering::Acquire), "Capture was cancelled.");
         ensure!(
@@ -383,6 +394,26 @@ impl Encoding {
             .context("Missing encoded frame sink.")?
             .downcast::<AppSink>()
             .map_err(|_| anyhow::anyhow!("Invalid frame sink."))?;
+        // Keep the publication and preview branch live while dropping frames
+        // before the encoder queue. The branch must not wait for video preroll.
+        let raw_frame_seen = Arc::new(AtomicBool::new(false));
+        if let Some(demand) = &screen_demand {
+            sink.set_property("async", false);
+            let demand = demand.clone();
+            let seen = raw_frame_seen.clone();
+            pipeline
+                .by_name("encoder_queue")
+                .and_then(|queue| queue.static_pad("sink"))
+                .context("Missing screen encoder gate.")?
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    seen.store(true, Ordering::Relaxed);
+                    if demand.load(Ordering::Acquire) {
+                        gst::PadProbeReturn::Ok
+                    } else {
+                        gst::PadProbeReturn::Drop
+                    }
+                });
+        }
         let gate = preview.gate;
         pipeline
             .by_name("preview_gate")
@@ -422,6 +453,8 @@ impl Encoding {
             epoch_us,
             capture: source.clone(),
             preview_sink,
+            screen_demand,
+            raw_frame_seen,
             previews: preview.latest,
             camera_feed,
             rate,
@@ -434,7 +467,13 @@ impl Encoding {
         let started = Instant::now();
         while !stop.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(8) {
             encoding.check_bus()?;
-            if let Some(sample) = encoding
+            if encoding.screen_demand.is_some() {
+                if encoding.raw_frame_seen.load(Ordering::Relaxed) {
+                    encoding.validate_dimensions()?;
+                    return Ok(encoding);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            } else if let Some(sample) = encoding
                 .sink
                 .try_pull_sample(gst::ClockTime::from_mseconds(50))
             {
@@ -443,7 +482,7 @@ impl Encoding {
                 return Ok(encoding);
             }
         }
-        bail!("Capture was cancelled or the hardware encoder did not produce a frame.")
+        bail!("Capture was cancelled or the source did not produce a frame.")
     }
 
     fn check_bus(&self) -> Result<()> {
@@ -520,6 +559,8 @@ impl Encoding {
         let started = Instant::now();
         let mut last_frame = Instant::now();
         let mut last_report = Instant::now();
+        let mut last_raw_frame = Instant::now();
+        let mut was_sending = false;
         let mut counters = Metrics {
             encoder_bitrate: self.encoder.property::<u32>("bitrate") as u64 * 1000,
             ..Default::default()
@@ -538,6 +579,7 @@ impl Encoding {
         let mut first_feedback = false;
         let mut last_rate_update = Instant::now();
         let mut reported_bytes = 0;
+        let mut reported_frames = 0;
         let mut waiting_for_key = true;
         let mut last_key_request = Instant::now() - Duration::from_secs(1);
         while !stop.load(Ordering::Acquire) {
@@ -556,8 +598,25 @@ impl Encoding {
                     bytes: bytes.to_vec(),
                 });
             }
-            if let Some(source) = &source {
+            let sending = self
+                .screen_demand
+                .as_ref()
+                .is_none_or(|demand| demand.load(Ordering::Acquire));
+            if self.raw_frame_seen.swap(false, Ordering::Relaxed) {
+                last_raw_frame = Instant::now();
+            }
+            if !sending {
+                ensure!(
+                    last_raw_frame.elapsed() < Duration::from_secs(8),
+                    "Capture stopped producing frames."
+                );
+                last_frame = Instant::now();
+                waiting_for_key = true;
+            }
+            let resumed = sending && !was_sending;
+            if sending && let Some(source) = &source {
                 if source.take_keyframe_request()
+                    || resumed
                     || (waiting_for_key && last_key_request.elapsed() >= Duration::from_millis(500))
                 {
                     keyframe_count += 1;
@@ -569,19 +628,23 @@ impl Encoding {
                     feedback = Some(target.target_bitrate_bps);
                 }
             }
+            was_sending = sending;
             counters.congestion_bps = feedback;
             let requested = self.rate.requested();
             let user_changed =
                 counters.requested_bitrate != 0 && requested != counters.requested_bitrate;
-            if nvenc_vbv && (user_changed || counters.requested_bitrate == 0) {
+            if sending && nvenc_vbv && (resumed || user_changed || counters.requested_bitrate == 0)
+            {
                 let buffer_kbits = nvenc_vbv_kbits(requested, self.mode.fps);
                 if self.encoder.property::<u32>("vbv-buffer-size") != buffer_kbits {
                     self.encoder.set_property("vbv-buffer-size", buffer_kbits);
                 }
             }
-            if first_feedback
-                || requested != counters.requested_bitrate
-                || last_rate_update.elapsed() >= Duration::from_secs(1)
+            if sending
+                && (resumed
+                    || first_feedback
+                    || requested != counters.requested_bitrate
+                    || last_rate_update.elapsed() >= Duration::from_secs(1))
             {
                 // AMF can internally reconfigure on property changes. Coalesce
                 // periodic BWE updates; user edits and first feedback apply now.
@@ -601,7 +664,7 @@ impl Encoding {
                 first_feedback = false;
             }
             counters.requested_bitrate = requested;
-            if user_changed {
+            if sending && user_changed {
                 // A hardware reconfiguration can change codec headers. Resume
                 // on a fresh self-contained frame instead of feeding old queued
                 // reference frames across the live edit to the decoder.
@@ -614,60 +677,68 @@ impl Encoding {
                 .first
                 .take()
                 .or_else(|| self.sink.try_pull_sample(gst::ClockTime::from_mseconds(50)));
-            let Some(sample) = sample else {
+            if let Some(sample) = sample.filter(|_| {
+                sending
+                    && self
+                        .screen_demand
+                        .as_ref()
+                        .is_none_or(|demand| demand.load(Ordering::Acquire))
+            }) {
+                last_frame = Instant::now();
+                let buffer = sample
+                    .buffer()
+                    .context("Encoder returned an empty buffer.")?;
+                let payload = buffer
+                    .map_readable()
+                    .context("Could not read encoded GPU output.")?;
+                let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                counters.frames += 1;
+                counters.bytes += payload.len() as u64;
+                if let Some(source) = &source
+                    && (key || !waiting_for_key)
+                {
+                    let timestamp_us = self.epoch_us.saturating_add(
+                        buffer
+                            .pts()
+                            .or(buffer.dts())
+                            .map(|pts| pts.useconds())
+                            .unwrap_or_else(|| started.elapsed().as_micros() as u64)
+                            .min(i64::MAX as u64) as i64,
+                    );
+                    let accepted = source.capture_encoded_frame(&EncodedVideoFrame {
+                        codec: match self.codec {
+                            Codec::Av1 => EncodedVideoCodec::AV1,
+                            Codec::H265 => EncodedVideoCodec::H265,
+                            Codec::H264 => EncodedVideoCodec::H264,
+                        },
+                        payload: &payload,
+                        timestamp_us,
+                        frame_type: if key {
+                            EncodedFrameType::Key
+                        } else {
+                            EncodedFrameType::Delta
+                        },
+                        resolution: VideoResolution {
+                            width: self.mode.width,
+                            height: self.mode.height,
+                        },
+                        frame_metadata: None,
+                    });
+                    waiting_for_key = !accepted;
+                    if accepted {
+                        counters.accepted += 1;
+                    }
+                }
+            } else if sending {
                 ensure!(
                     last_frame.elapsed() < Duration::from_secs(8),
                     "Capture stopped producing frames."
                 );
-                continue;
-            };
-            last_frame = Instant::now();
-            let buffer = sample
-                .buffer()
-                .context("Encoder returned an empty buffer.")?;
-            let payload = buffer
-                .map_readable()
-                .context("Could not read encoded GPU output.")?;
-            let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-            counters.frames += 1;
-            counters.bytes += payload.len() as u64;
-            if let Some(source) = &source
-                && (key || !waiting_for_key)
-            {
-                let timestamp_us = self.epoch_us.saturating_add(
-                    buffer
-                        .pts()
-                        .or(buffer.dts())
-                        .map(|pts| pts.useconds())
-                        .unwrap_or_else(|| started.elapsed().as_micros() as u64)
-                        .min(i64::MAX as u64) as i64,
-                );
-                let accepted = source.capture_encoded_frame(&EncodedVideoFrame {
-                    codec: match self.codec {
-                        Codec::Av1 => EncodedVideoCodec::AV1,
-                        Codec::H265 => EncodedVideoCodec::H265,
-                        Codec::H264 => EncodedVideoCodec::H264,
-                    },
-                    payload: &payload,
-                    timestamp_us,
-                    frame_type: if key {
-                        EncodedFrameType::Key
-                    } else {
-                        EncodedFrameType::Delta
-                    },
-                    resolution: VideoResolution {
-                        width: self.mode.width,
-                        height: self.mode.height,
-                    },
-                    frame_metadata: None,
-                });
-                waiting_for_key = !accepted;
-                if accepted {
-                    counters.accepted += 1;
-                }
             }
             counters.elapsed_seconds = started.elapsed().as_secs_f64();
-            counters.fps = counters.frames as f64 / started.elapsed().as_secs_f64().max(0.001);
+            if self.screen_demand.is_none() {
+                counters.fps = counters.frames as f64 / counters.elapsed_seconds.max(0.001);
+            }
             if last_report.elapsed() >= Duration::from_millis(500) {
                 ensure!(
                     sources::validate(&self.capture),
@@ -677,7 +748,12 @@ impl Encoding {
                 counters.encoded_bps = ((counters.bytes - reported_bytes) as f64 * 8.0
                     / last_report.elapsed().as_secs_f64())
                     as u64;
+                if self.screen_demand.is_some() {
+                    counters.fps = (counters.frames - reported_frames) as f64
+                        / last_report.elapsed().as_secs_f64();
+                }
                 reported_bytes = counters.bytes;
+                reported_frames = counters.frames;
                 if self.rate.diagnostic_enabled.load(Ordering::Relaxed) {
                     counters.capture_queue_frames = self
                         .pipeline

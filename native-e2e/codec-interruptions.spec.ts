@@ -34,6 +34,8 @@ for (const codec of ["av1", "h265"] as const) {
       displayName: "Publisher",
       codec,
       seconds: 35,
+      // This isolated SFU allows reversible mute; policy mute normally ends sharing.
+      allowTemporaryMute: true,
       quality: {
         resolution: "p1080",
         fps: 60,

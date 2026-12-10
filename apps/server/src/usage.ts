@@ -5,6 +5,7 @@ import {
   type UsagePoint,
 } from "@podetelar/contracts";
 import { parseUploadWindows, UploadQuality } from "./upload-quality.js";
+import { ViewerQuality } from "./viewer-quality.js";
 
 const MINUTE = 60_000;
 const RETENTION = 400 * 86400000;
@@ -96,7 +97,9 @@ export class Usage {
       "INSERT OR IGNORE INTO usage_users(id,room,name) SELECT participant_id, room_id, display_name FROM sessions;",
     );
     this.uploadQuality = new UploadQuality(this.db);
+    this.viewerQuality = new ViewerQuality(this.db);
   }
+  readonly viewerQuality: ViewerQuality;
   remember(room: string, participant: string, name: string, deviceId?: string) {
     if (deviceId !== undefined) deviceIdSchema.parse(deviceId);
     this.db
@@ -113,7 +116,11 @@ export class Usage {
   }
   sample() {
     if (this.work) return this.work;
-    this.work = this.collect()
+    this.work = Promise.resolve()
+      .then(() => {
+        this.viewerQuality.prune(this.now());
+        return this.collect();
+      })
       .catch(() => {
         this.available = false;
       })
@@ -225,7 +232,9 @@ export class Usage {
             `DELETE FROM usage_users
               WHERE id NOT IN (SELECT DISTINCT user FROM usage_minutes)
               AND id NOT IN (SELECT participant_id FROM sessions WHERE expires_at > ?)
-              AND NOT EXISTS (SELECT 1 FROM upload_quality_windows WHERE participant=usage_users.id)`,
+              AND NOT EXISTS (SELECT 1 FROM upload_quality_windows WHERE participant=usage_users.id)
+              AND NOT EXISTS (SELECT 1 FROM viewer_quality_windows WHERE viewer=usage_users.id)
+              AND NOT EXISTS (SELECT 1 FROM viewer_quality_windows WHERE publisher=usage_users.id)`,
           )
           .run(at);
         this.prunedAt = at;

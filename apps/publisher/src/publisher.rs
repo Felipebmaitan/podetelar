@@ -693,6 +693,7 @@ pub struct Stream {
     pub preview_uploads: Arc<AtomicU64>,
     pub delivery: Arc<Mutex<delivery::Metrics>>,
     delivery_task: JoinHandle<()>,
+    demand_task: JoinHandle<()>,
     diagnostic_task: Option<JoinHandle<()>>,
     config: StreamConfig,
     rate: RateControl,
@@ -726,7 +727,7 @@ impl Drop for StopOnDrop {
 impl Stream {
     pub async fn update_policy(
         mut self,
-        room: &Room,
+        room: &Arc<Room>,
         admission: Admission,
         stop: Arc<AtomicBool>,
         policy: StreamPolicy,
@@ -779,22 +780,43 @@ impl Stream {
         self.video.is_muted()
     }
 
-    pub fn constrain_watchers(&self, room: &Room) {
-        self.rate
-            .set_viewer_cap(crate::playback::requested_cap(room, self.config.kind()));
-    }
-
     pub fn encoder(&self) -> &Encoder {
         &self.config.encoder
     }
     pub fn preview_captures(&self) -> u64 {
         self.preview_capture.gate.captures()
     }
-    pub async fn start(room: &Room, config: StreamConfig, stop: Arc<AtomicBool>) -> Result<Self> {
+
+    pub async fn outbound_bytes(&self) -> Result<(u64, u64)> {
+        async fn bytes(track: LocalTrack) -> Result<u64> {
+            let stats = tokio::time::timeout(Duration::from_millis(500), track.get_stats())
+                .await
+                .context("Outbound media stats timed out.")??;
+            Ok(stats
+                .into_iter()
+                .filter_map(|stat| match stat {
+                    livekit::webrtc::stats::RtcStats::OutboundRtp(rtp) => Some(rtp.sent.bytes_sent),
+                    _ => None,
+                })
+                .sum())
+        }
+        let audio = async {
+            match &self.audio {
+                Some((_, track)) => bytes(LocalTrack::Audio(track.clone())).await,
+                None => Ok(0),
+            }
+        };
+        tokio::try_join!(bytes(LocalTrack::Video(self.video.clone())), audio)
+    }
+    pub async fn start(
+        room: &Arc<Room>,
+        config: StreamConfig,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
         Self::start_with_upload_cap(room, config, stop, None).await
     }
     pub async fn start_with_upload_cap(
-        room: &Room,
+        room: &Arc<Room>,
         mut config: StreamConfig,
         stop: Arc<AtomicBool>,
         upload_cap: Option<u64>,
@@ -808,7 +830,7 @@ impl Stream {
         Ok(active)
     }
     async fn start_with_preview(
-        room: &Room,
+        room: &Arc<Room>,
         config: StreamConfig,
         stop: Arc<AtomicBool>,
         upload_cap: Option<u64>,
@@ -817,6 +839,9 @@ impl Stream {
         let mut lease = StopOnDrop::new(stop.clone());
         let mode = config.mode()?;
         let source = config.source.clone();
+        let camera = source.is_camera();
+        let demand = (!camera).then(|| Arc::new(AtomicBool::new(false)));
+        let video_demand = demand.clone();
         let encoder = config.encoder.clone();
         let cancelled = stop.clone();
         let rate = RateControl::new(mode.bitrate);
@@ -832,6 +857,7 @@ impl Stream {
                 &cancelled,
                 encoding_rate,
                 capture,
+                video_demand,
             )
         })
         .await
@@ -845,7 +871,6 @@ impl Stream {
             width: mode.width,
             height: mode.height,
         });
-        let camera = config.source.is_camera();
         let track = LocalVideoTrack::create_video_track(
             if camera {
                 CAMERA_TRACK_NAME
@@ -916,6 +941,31 @@ impl Stream {
         ));
         let audio_choice = config.audio.clone();
         let exclusions = config.exclusions.clone();
+        let demand_room = room.clone();
+        let demand_stop = stop.clone();
+        let demand_rate = rate.clone();
+        let screen_demand = demand.clone();
+        let demand_codec = config.encoder.codec;
+        let kind = config.kind();
+        let demand_task = tokio::spawn(async move {
+            while !demand_stop.load(Ordering::Acquire) {
+                let (wanted, cap) =
+                    crate::playback::watcher_demand(&demand_room, kind, Some(demand_codec));
+                if let Some(demand) = &screen_demand {
+                    let wanted =
+                        wanted && demand_room.connection_state() == ConnectionState::Connected;
+                    // Keep the last encoder settings while idle. Apply the new
+                    // viewer cap before reopening the encoder gate.
+                    if wanted {
+                        demand_rate.set_viewer_cap(cap);
+                    }
+                    demand.store(wanted, Ordering::Release);
+                } else {
+                    demand_rate.set_viewer_cap(cap);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
         let mut active = Self {
             stop: lease,
             task,
@@ -932,13 +982,14 @@ impl Stream {
             preview_capture,
             delivery,
             delivery_task,
+            demand_task,
             diagnostic_task: None,
             config,
             rate,
             mode,
         };
         if !camera && audio_choice != audio::Choice::Off {
-            let source = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 50);
+            let source = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
             let track = LocalAudioTrack::create_audio_track(
                 AUDIO_TRACK_NAME,
                 RtcAudioSource::Native(source.clone()),
@@ -955,6 +1006,7 @@ impl Stream {
                     counters,
                     Some(source),
                     None,
+                    demand,
                 );
                 outgoing.disable();
                 cancel.store(true, Ordering::Release);
@@ -1013,7 +1065,7 @@ impl Stream {
 
     pub async fn fallback(
         self,
-        room: &Room,
+        room: &Arc<Room>,
         admission: Admission,
         stop: Arc<AtomicBool>,
         config: StreamConfig,
@@ -1097,6 +1149,7 @@ impl Stream {
         if let Some(task) = self.diagnostic_task {
             task.abort();
         }
+        self.demand_task.abort();
         self.delivery_task.abort();
         let _ = self.delivery_task.await;
         let captured = self
@@ -1529,7 +1582,6 @@ impl Streams {
             return Ok("");
         };
         active.rate.set_upload_cap(cap);
-        active.constrain_watchers(&joined.room);
         if active.finished() {
             let active = slot.take().expect("finished stream");
             active.stop(&joined.room).await?;

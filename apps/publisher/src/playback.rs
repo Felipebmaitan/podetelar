@@ -1,4 +1,5 @@
 //! Native room subscriptions. No capture, browser, or application authority in UI state.
+use crate::quality::Codec;
 use anyhow::{Context, Result};
 use eframe::egui;
 use futures_util::StreamExt;
@@ -309,12 +310,41 @@ fn received_rate(previous: &ReceivedCounters, current: &ReceivedCounters) -> Opt
     (elapsed > 0.0).then(|| (bytes as f64 * 8.0 / elapsed).round() as u64)
 }
 
+#[derive(Default)]
+struct WatchAttributes {
+    announced: HashMap<String, String>,
+    dirty: bool,
+}
+
+impl WatchAttributes {
+    fn stage(&mut self, next: &HashMap<String, String>) -> Option<HashMap<String, String>> {
+        if !self.dirty && &self.announced == next {
+            return None;
+        }
+        let mut changes = next.clone();
+        for key in self.announced.keys() {
+            if !next.contains_key(key) {
+                changes.insert(key.clone(), String::new());
+            }
+        }
+        // LiveKit may apply a request whose acknowledgment was lost. Retain
+        // every possibly announced key until a successful update clears it.
+        self.announced.extend(next.clone());
+        self.dirty = true;
+        Some(changes)
+    }
+
+    fn acknowledge(&mut self, next: HashMap<String, String>) {
+        self.announced = next;
+        self.dirty = false;
+    }
+}
+
 pub struct Playback {
     timing: Option<Arc<crate::av_qualification::Events>>,
     watches: HashMap<String, Watch>,
     pumps: HashMap<String, Pump>,
-    announced: HashMap<String, String>,
-    announce_dirty: bool,
+    attributes: WatchAttributes,
     previews: HashMap<String, PreviewImage>,
     hevc: bool,
     av1: bool,
@@ -359,8 +389,7 @@ impl Playback {
             timing: None,
             watches: HashMap::new(),
             pumps: HashMap::new(),
-            announced: HashMap::new(),
-            announce_dirty: false,
+            attributes: WatchAttributes::default(),
             previews: HashMap::new(),
             measure_audio: false,
             budget: crate::network::ReceiveBudget::default(),
@@ -379,7 +408,7 @@ impl Playback {
         self.pumps.clear();
         self.previews.clear();
         self.received.clear();
-        self.announce_dirty = true;
+        self.attributes.dirty = true;
         for watch in self.watches.values_mut() {
             watch.diagnostic_task = None;
             watch
@@ -935,13 +964,7 @@ impl Playback {
                     .store(false, Ordering::Relaxed);
             }
         }
-        if announce != self.announced || self.announce_dirty {
-            let mut changes = announce.clone();
-            for key in self.announced.keys() {
-                if !announce.contains_key(key) {
-                    changes.insert(key.clone(), String::new());
-                }
-            }
+        if let Some(changes) = self.attributes.stage(&announce) {
             tokio::time::timeout(
                 Duration::from_secs(3),
                 room.local_participant().set_attributes(changes),
@@ -951,8 +974,7 @@ impl Playback {
             .map_err(|_| {
                 anyhow::anyhow!("Could not update watching preferences. Rejoin the room.")
             })?;
-            self.announced = announce;
-            self.announce_dirty = false;
+            self.attributes.acknowledge(announce);
         }
         tiles.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(tiles)
@@ -1099,32 +1121,62 @@ pub fn qualification_tone() -> Result<AudioPipeline> {
 /// A limit applies only while the same participant also requests this publisher.
 /// The minimum watcher allowance is shared by the single encoder, not per viewer.
 pub fn requested_cap(room: &Room, kind: Kind) -> Option<u64> {
+    watcher_demand(room, kind, None).1
+}
+
+/// A screen's existing Watch announcements also signal demand for its live media.
+/// The cap still applies to every admitted watcher during codec negotiation.
+pub fn watcher_demand(room: &Room, kind: Kind, codec: Option<Codec>) -> (bool, Option<u64>) {
     let identity = room.local_participant().identity();
     let id = kind.stream_id(identity.as_str());
     let watch = format!("{WATCH_PREFIX}{id}");
     let limit = format!("{LIMIT_PREFIX}{id}");
-    room.remote_participants()
-        .values()
-        .filter_map(|p| {
-            let attributes = p.attributes();
-            if !attributes
-                .get(&watch)
-                .is_some_and(|v| matches!(v.as_str(), "hevc" | "h264" | "av1"))
-            {
-                return None;
-            }
-            attributes
-                .get(&limit)?
-                .parse::<u64>()
-                .ok()
-                .filter(|bps| (64_000..=100_000_000).contains(bps))
-        })
-        .min()
+    let mut wanted = false;
+    let mut cap = None;
+    for participant in room.remote_participants().values() {
+        let attributes = participant.attributes();
+        let Some(requested) = attributes.get(&watch).map(String::as_str) else {
+            continue;
+        };
+        if !matches!(requested, "hevc" | "h264" | "av1") {
+            continue;
+        }
+        wanted |= codec.is_none_or(|codec| requested == codec_policy::name(codec));
+        if let Some(allowance) = attributes
+            .get(&limit)
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|bps| (64_000..=100_000_000).contains(bps))
+        {
+            cap = Some(cap.map_or(allowance, |current: u64| current.min(allowance)));
+        }
+    }
+    (wanted, cap)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_clears_a_watch_even_if_the_start_acknowledgment_was_lost() {
+        let mut attributes = WatchAttributes::default();
+        let idle = HashMap::from([(codec_policy::CAPABILITIES.to_owned(), "h264".to_owned())]);
+        let mut watch = idle.clone();
+        let key = format!("{WATCH_PREFIX}publisher");
+        watch.insert(key.clone(), "h264".to_owned());
+
+        attributes.stage(&idle).unwrap();
+        attributes.acknowledge(idle.clone());
+        assert_eq!(attributes.stage(&watch), Some(watch));
+        // The start may have reached LiveKit. A Stop must clear its key even
+        // without a confirmed start, and retry until the clear is confirmed.
+        let mut cleared = idle.clone();
+        cleared.insert(key, String::new());
+        assert_eq!(attributes.stage(&idle), Some(cleared.clone()));
+        assert_eq!(attributes.stage(&idle), Some(cleared));
+        attributes.acknowledge(idle.clone());
+        assert_eq!(attributes.stage(&idle), None);
+    }
 
     #[tokio::test]
     async fn completed_subscribed_task_retains_backoff_until_replacement_is_due() {

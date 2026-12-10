@@ -89,6 +89,7 @@ physical 4K120, synchronized A/V latency or multi-friend load. Record actual har
 and deployment evidence, with unresolved limits, in the PR.
 
 The preview clock unit test covers the initial capture and minimum minute interval.
-Current native media scenarios also check initial previews and reconnect recovery,
-but do not observe two minute-separated uploads. They cannot establish full
-end-to-end periodic preview cadence.
+The Windows on-demand screen scenario in `native-room.spec.ts` observes two
+thumbnail uploads, including one while waiting for viewers. It also samples
+publisher RTP and encoded frames before, during and between Watch requests.
+Native media scenarios separately check preview recovery after reconnect.

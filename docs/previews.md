@@ -2,6 +2,11 @@
 
 An unwatched screen tile receives a JPEG. Viewers subscribe to live cameras automatically when hardware and their watching allowance permit. Publishers generate one still per source when capture starts and no more than one every 60 seconds after that. Joining, Watch/Stop watching, HTTP retries and a media reconnect do not request a new capture. A late viewer can receive the latest available screen image immediately.
 
+A native screen share keeps its publication visible while it waits for a viewer.
+An admitted Watch request for the published codec starts video encoding and
+audio upload. When the last viewer stops watching or disconnects, both pause.
+The thumbnail and capture cadence continue through those transitions.
+
 A publisher's live camera view uses frames from the ongoing capture while the
 tile is visible. It does not use the shared JPEG or start a subscription.
 

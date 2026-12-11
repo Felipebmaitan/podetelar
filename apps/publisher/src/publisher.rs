@@ -188,6 +188,7 @@ pub struct Snapshot {
     pub camera_mode: Option<Mode>,
     pub camera_feed: Option<Arc<crate::encoding::CameraFeed>>,
     pub sources: Vec<SourceInfo>,
+    pub screen_recording_warning: bool,
     pub cameras: Vec<camera::Info>,
     pub refreshing_cameras: bool,
     pub cameras_ready: bool,
@@ -226,6 +227,7 @@ impl Default for Snapshot {
             camera_mode: None,
             camera_feed: None,
             sources: Vec::new(),
+            screen_recording_warning: false,
             cameras: Vec::new(),
             refreshing_cameras: false,
             cameras_ready: false,
@@ -1639,6 +1641,42 @@ impl Streams {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn recover_screen_sources(snapshot: Arc<Mutex<Snapshot>>, shutdown: Arc<Shutdown>) {
+    // Each retry launches a fresh ScreenCaptureKit helper. Run independently
+    // of the room worker so joining or reconnecting cannot delay recovery.
+    while !shutdown.requested.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if shutdown.requested.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(sources) = tokio::task::spawn_blocking(sources::enumerate).await else {
+            return;
+        };
+        if sources.is_empty() {
+            continue;
+        }
+        update(&snapshot, |state| {
+            state.sources = sources.into_iter().map(|source| source.info).collect();
+            state.screen_recording_warning = false;
+        });
+        // A slow or temporarily unavailable audio inventory must not delay
+        // video recovery or leave the application catalog permanently empty.
+        let mut delay = Duration::from_secs(1);
+        while !shutdown.requested.load(Ordering::Acquire) {
+            if let Ok(Ok(applications)) = tokio::task::spawn_blocking(audio::applications).await {
+                if !shutdown.requested.load(Ordering::Acquire) {
+                    update(&snapshot, |state| state.applications = applications);
+                }
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+        return;
+    }
+}
+
 async fn worker(
     mut commands: mpsc::Receiver<QueuedCommand>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -1650,7 +1688,7 @@ async fn worker(
     // encoder sessions. Camera discovery runs when sharing or refreshing cameras.
     #[cfg(windows)]
     let _ = gstreamer::Plugin::load_by_name("mediafoundation");
-    let mut sources = sources::enumerate();
+    let sources = sources::enumerate();
     let mut cameras: Vec<camera::Device> = Vec::new();
     let mut camera_discovery: Option<JoinHandle<Result<Vec<camera::Device>>>> = None;
     let publish_cameras = |result: Result<Vec<camera::Device>>| {
@@ -1671,23 +1709,24 @@ async fn worker(
         result
     };
     let encoders = crate::encoding::encoders();
-    let applications = audio::applications();
+    let applications =
+        (!cfg!(target_os = "macos") || !sources.is_empty()).then(audio::applications);
     update(&snapshot, |state| {
         state.sources = sources.iter().map(|source| source.info.clone()).collect();
         state.encoders = encoders;
         match applications {
-            Ok(applications) => state.applications = applications,
-            Err(_) => {
+            Some(Ok(applications)) => state.applications = applications,
+            Some(Err(_)) => {
                 state.error =
                     "Audio application discovery is unavailable. Video remains available.".into()
             }
+            None => {}
         }
     });
     #[cfg(target_os = "macos")]
     if sources.is_empty() {
-        update(&snapshot, |state| {
-            state.error = "Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording, then refresh sources.".into()
-        });
+        update(&snapshot, |state| state.screen_recording_warning = true);
+        tokio::spawn(recover_screen_sources(snapshot.clone(), shutdown.clone()));
     }
     let mut session: Option<Session> = None;
     let mut streams = Streams::default();
@@ -1756,10 +1795,16 @@ async fn worker(
         };
         let command = queued.command;
         if matches!(command, Command::RefreshSources) {
-            sources = sources::enumerate();
-            update(&snapshot, |state| {
-                state.sources = sources.iter().map(|source| source.info.clone()).collect()
-            });
+            // Recovery already refreshes the catalog while this warning is shown.
+            if !snapshot
+                .lock()
+                .is_ok_and(|state| state.screen_recording_warning)
+            {
+                let sources = sources::enumerate();
+                update(&snapshot, |state| {
+                    state.sources = sources.into_iter().map(|source| source.info).collect()
+                });
+            }
             continue;
         }
         if let Command::RefreshCameras { preview_release } = command {
@@ -2055,7 +2100,7 @@ async fn worker(
                     });
                 }
                 Command::RefreshSources => {
-                    sources = sources::enumerate();
+                    let sources = sources::enumerate();
                     update(&snapshot, |state| {
                         state.sources = sources.iter().map(|source| source.info.clone()).collect();
                         state.encoders = crate::encoding::encoders();

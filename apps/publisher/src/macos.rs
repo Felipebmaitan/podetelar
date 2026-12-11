@@ -176,6 +176,57 @@ pub fn default_output_uid() -> Result<Option<String>> {
         .to_owned();
     Ok((!uid.is_empty()).then_some(uid))
 }
+
+struct BoundedProbe {
+    requests: std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<Result<Option<String>>>>,
+}
+
+impl BoundedProbe {
+    fn new(name: &str, query: fn() -> Result<Option<String>>) -> Self {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<Option<String>>>>(0);
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                while let Ok(reply) = rx.recv() {
+                    let _ = reply.send(query());
+                }
+            });
+        Self { requests: tx }
+    }
+
+    fn query(&self, timeout: std::time::Duration) -> Result<Option<String>> {
+        use std::sync::mpsc::{TrySendError, sync_channel};
+        let deadline = std::time::Instant::now() + timeout;
+        let (reply_tx, reply_rx) = sync_channel(1);
+        loop {
+            match self.requests.try_send(reply_tx.clone()) {
+                Ok(()) => break,
+                Err(TrySendError::Full(_)) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        anyhow::bail!("CoreAudio default output query timed out.");
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    anyhow::bail!("CoreAudio route probe unavailable.");
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        reply_rx
+            .recv_timeout(remaining)
+            .map_err(|_| anyhow::anyhow!("CoreAudio default output query timed out."))?
+    }
+}
+
+pub fn default_output_uid_within(timeout: std::time::Duration) -> Result<Option<String>> {
+    static PROBE: std::sync::OnceLock<BoundedProbe> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| BoundedProbe::new("podetelar-coreaudio-route", default_output_uid))
+        .query(timeout)
+}
 fn spawn(action: &str, request: &Value) -> Result<Child> {
     let mut child = Command::new(helper()?)
         .arg(action)
@@ -445,9 +496,32 @@ mod tests {
 
     #[test]
     fn default_output_uid_queries_coreaudio_cleanly() {
-        let uid = default_output_uid().unwrap();
+        let uid = default_output_uid_within(std::time::Duration::from_secs(2)).unwrap();
         if let Some(uid) = uid {
             assert!(!uid.is_empty());
         }
+    }
+
+    #[test]
+    fn bounded_probe_times_out_when_query_stalls() {
+        fn stalled() -> Result<Option<String>> {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            Ok(Some("late".into()))
+        }
+        let probe = BoundedProbe::new("podetelar-coreaudio-timeout-test", stalled);
+        let started = std::time::Instant::now();
+        assert!(probe.query(std::time::Duration::from_millis(40)).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        // A second caller while the first is still stalled also bounds its wait.
+        assert!(probe.query(std::time::Duration::from_millis(20)).is_err());
+        // Once the stalled call completes, the single worker recovers.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            probe
+                .query(std::time::Duration::from_secs(1))
+                .unwrap()
+                .as_deref(),
+            Some("late")
+        );
     }
 }

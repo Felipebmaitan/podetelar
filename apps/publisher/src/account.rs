@@ -133,7 +133,7 @@ impl Client {
                                 next=Instant::now();
                             }
                             Command::SignOut=>{
-                                pending=None;let mut warning=None;if let Some(c)=credential.take(){let revoked=c.authorize(http.post(format!("{}/api/auth/logout",c.server))).header("Origin",&c.server).send().await.is_ok_and(|response|response.status().is_success());let removed=remove(&c.server).is_ok();if !revoked||!removed{warning=Some("Discord sign-out could not be fully confirmed. Check server access and local credential storage.");}}
+                                pending=None;let mut warning=None;if let Some(c)=credential.take(){let revoked=c.authorize(http.post(format!("{}/api/auth/logout",c.server))).header("Origin",&c.server).send().await.is_ok_and(|response|response.status().is_success());let removed=remove(&c).is_ok();if !revoked||!removed{warning=Some("Discord sign-out could not be fully confirmed. Check server access and local credential storage.");}}
                                 update(&shared,|s|{s.account=None;s.credential=None;s.busy=false;s.error.clear();});
                                 if let Some(warning)=warning{set_error(&shared,warning);}
                             }
@@ -192,7 +192,7 @@ impl Client {
                                 next_config = Instant::now() + interval;
                             }
                             if let Some(c)=&credential&&let Ok(response)=c.authorize(http.get(format!("{server}/api/auth/session"))).send().await{
-                                if response.status()==reqwest::StatusCode::UNAUTHORIZED{let _=remove(&server);credential=None;update(&shared,|s|{s.account=None;s.credential=None;});}
+                                if response.status()==reqwest::StatusCode::UNAUTHORIZED{let _=remove(c);credential=None;update(&shared,|s|{s.account=None;s.credential=None;});}
                                 else if let Ok(bytes)=checked(response).await&&let Ok(account)=serde_json::from_slice::<Account>(&bytes){update(&shared,|s|{s.account=Some(account);s.credential=credential.clone();});}
                             }
                             next=Instant::now()+SESSION_REFRESH_INTERVAL;
@@ -305,9 +305,15 @@ fn save(credential: &Credential) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))
 }
 #[cfg(windows)]
-fn remove(server: &str) -> Result<()> {
-    match entry(server)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+fn remove(credential: &Credential) -> Result<()> {
+    let entry = entry(&credential.server)?;
+    match entry.get_password() {
+        Ok(current) if current != credential.token => Ok(()),
+        Ok(_) => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => anyhow::bail!("Could not clear remembered Discord login."),
+        },
+        Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => anyhow::bail!("Could not clear remembered Discord login."),
     }
 }
@@ -549,20 +555,13 @@ mod unix_store {
         }
     }
 
-    pub(super) fn load_in(dir: &Path, server: &str) -> Result<Option<Credential>> {
-        ensure!(
-            crate::admission::valid_server(server),
-            "Invalid login server."
-        );
-        let Some(dir_fd) = open_private_dir_for_read(dir)? else {
-            return Ok(None);
-        };
+    fn read_from_dir(dir_fd: RawFd, server: &str) -> Result<Option<Credential>> {
         let name = file_name(server)?;
         let raw = unsafe {
             libc::openat(
-                dir_fd.as_raw_fd(),
+                dir_fd,
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if raw < 0 {
@@ -597,6 +596,17 @@ mod unix_store {
             server: stored.server,
             token: stored.token,
         }))
+    }
+
+    pub(super) fn load_in(dir: &Path, server: &str) -> Result<Option<Credential>> {
+        ensure!(
+            crate::admission::valid_server(server),
+            "Invalid login server."
+        );
+        let Some(dir_fd) = open_private_dir_for_read(dir)? else {
+            return Ok(None);
+        };
+        read_from_dir(dir_fd.as_raw_fd(), server)
     }
 
     pub(super) fn save_in(dir: &Path, credential: &Credential) -> Result<()> {
@@ -680,11 +690,12 @@ mod unix_store {
         Ok(())
     }
 
-    pub(super) fn remove_in(dir: &Path, server: &str) -> Result<()> {
+    pub(super) fn remove_in(dir: &Path, credential: &Credential) -> Result<()> {
         ensure!(
-            crate::admission::valid_server(server),
+            crate::admission::valid_server(&credential.server),
             "Invalid login server."
         );
+        ensure!(valid_token(&credential.token), "Invalid remembered login.");
         let Some(dir_fd) = open_dir_nofollow(dir)? else {
             return Ok(());
         };
@@ -695,7 +706,13 @@ mod unix_store {
             "Local credential storage directory is invalid."
         );
         lock_dir(dir_fd.as_raw_fd())?;
-        let name = file_name(server)?;
+        let Some(current) = read_from_dir(dir_fd.as_raw_fd(), &credential.server)? else {
+            return Ok(());
+        };
+        if current.token != credential.token {
+            return Ok(());
+        }
+        let name = file_name(&credential.server)?;
         let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
         if rc != 0 && std::io::Error::last_os_error().kind() != ErrorKind::NotFound {
             anyhow::bail!("Could not clear remembered Discord login.");
@@ -711,8 +728,8 @@ mod unix_store {
         save_in(&credentials_dir()?, credential)
     }
 
-    pub(super) fn remove(server: &str) -> Result<()> {
-        remove_in(&credentials_dir()?, server)
+    pub(super) fn remove(credential: &Credential) -> Result<()> {
+        remove_in(&credentials_dir()?, credential)
     }
 
     #[cfg(test)]
@@ -736,7 +753,7 @@ fn save(_credential: &Credential) -> Result<()> {
     anyhow::bail!("Local credential storage unavailable.")
 }
 #[cfg(not(any(windows, unix)))]
-fn remove(_server: &str) -> Result<()> {
+fn remove(_credential: &Credential) -> Result<()> {
     anyhow::bail!("Local credential storage unavailable.")
 }
 async fn checked(mut response: reqwest::Response) -> Result<Vec<u8>> {
@@ -788,7 +805,7 @@ mod tests {
             );
             Ok(())
         })();
-        let removed = remove(&server);
+        let removed = remove(&credential);
         assert!(result.is_ok());
         assert!(removed.is_ok());
         assert!(load(&server).unwrap().is_none());
@@ -872,10 +889,28 @@ mod tests {
             cred_three.for_server("https://three.example")
         );
 
-        unix_store::remove_in(&dir, server_one).unwrap();
+        // A stale credential removal must not delete a newer token saved for the same server.
+        let newer_two = Credential {
+            server: server_two.into(),
+            token: "d".repeat(43),
+        };
+        unix_store::save_in(&dir, &newer_two).unwrap();
+        unix_store::remove_in(&dir, &cred_two).unwrap();
+        assert_eq!(
+            unix_store::load_in(&dir, server_two)
+                .unwrap()
+                .unwrap()
+                .for_server(server_two),
+            newer_two.for_server(server_two)
+        );
+
+        // Removing a corrupt file fails closed rather than silently deleting it.
+        assert!(unix_store::remove_in(&dir, &cred_one).is_err());
+        unix_store::save_in(&dir, &cred_one).unwrap();
+        unix_store::remove_in(&dir, &cred_one).unwrap();
         assert!(!file_one.exists());
         assert!(unix_store::load_in(&dir, server_one).unwrap().is_none());
-        unix_store::remove_in(&dir, server_two).unwrap();
+        unix_store::remove_in(&dir, &newer_two).unwrap();
         assert!(!file_two.exists());
     }
     #[cfg(unix)]
@@ -926,12 +961,18 @@ mod tests {
             Some(credential.token.as_str())
         );
 
+        // A FIFO at the credential path must fail fast without blocking.
+        std::fs::remove_file(&file).unwrap();
+        let fifo = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(unix_store::load_in(&dir, server).is_err());
+
         // A symlinked credentials directory is rejected on read, write, and remove.
         let link_dir = root.path().join("link-credentials");
         std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
         assert!(unix_store::load_in(&link_dir, server).is_err());
         assert!(unix_store::save_in(&link_dir, &credential).is_err());
-        assert!(unix_store::remove_in(&link_dir, server).is_err());
+        assert!(unix_store::remove_in(&link_dir, &credential).is_err());
     }
     #[cfg(target_os = "macos")]
     #[test]

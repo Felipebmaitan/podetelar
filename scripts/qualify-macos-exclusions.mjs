@@ -61,7 +61,9 @@ const captureHelper = join(
 const burst = spawn(fixtures[0], ["--burst"], {
   stdio: ["pipe", "pipe", "ignore"],
 });
-const selected = spawn(captureHelper, ["audio"], {
+const selected = spawn(executable, ["--qualify-audio"], {
+  env: runtime,
+  timeout: 12000,
   stdio: ["pipe", "pipe", "ignore"],
 });
 try {
@@ -73,33 +75,27 @@ try {
     }),
   );
   assert.equal(identity.protected, false);
+  let report = "";
+  selected.stdout.on("data", (chunk) => {
+    report += chunk;
+    assert.ok(report.length < 65536);
+  });
+  const done = once(selected, "close");
   selected.stdin.end(
     JSON.stringify({
-      action: "audio",
-      pid: burst.pid,
-      created: identity.created,
+      choice: {
+        mode: "window",
+        application: { pid: burst.pid, created: identity.created },
+      },
+      seconds: 5,
     }),
   );
-  let pending = Buffer.alloc(0),
-    audible = 0;
-  selected.stdout.on("data", (chunk) => {
-    pending = Buffer.concat([pending, chunk]);
-    while (pending.length >= 4) {
-      const length = pending.readUInt32LE(0);
-      assert.ok(length <= 192000 && length % 4 === 0);
-      if (pending.length < length + 4) break;
-      for (let offset = 4; offset < length + 4; offset += 4) {
-        if (Math.abs(pending.readInt16LE(offset)) > 80) audible++;
-      }
-      pending = pending.subarray(length + 4);
-    }
-  });
   await delay(2500);
-  assert.equal(audible, 0);
   burst.stdin.end("play\n");
-  await delay(1000);
+  assert.equal((await done)[0], 0, "Window audio publisher failed.");
+  const metrics = JSON.parse(report);
   assert.ok(
-    audible > 2000,
+    metrics.channel_difference_peak > 0.003 && metrics.tones[0] > 0.001,
     "Short sound from idle selected window was missed.",
   );
 } finally {

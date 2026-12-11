@@ -205,6 +205,25 @@ final class OutputTap {
         if #available(macOS 14.2, *), tap != 0 { AudioHardwareDestroyProcessTap(tap) }
     }
 
+    // Read on the delivery queue, never in the device I/O callback. A route
+    // change can renegotiate the aggregate without changing process IDs.
+    func validFormat() -> Bool {
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: rate))
+        var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &rate) == noErr,
+              rate == 48000 else { return false }
+        var format = AudioStreamBasicDescription()
+        size = UInt32(MemoryLayout.size(ofValue: format))
+        property.mSelector = kAudioDevicePropertyStreamFormat
+        property.mScope = kAudioObjectPropertyScopeInput
+        return AudioObjectGetPropertyData(device, &property, 0, nil, &size, &format) == noErr
+            && format.mFormatID == kAudioFormatLinearPCM && format.mSampleRate == 48000
+            && format.mChannelsPerFrame == 2 && format.mBitsPerChannel == 32
+            && format.mBytesPerFrame == 8 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+    }
+
     func start(_ members: Set<Renderer>, samples: DispatchQueue, consume: @escaping (Data) -> Void) throws {
         guard #available(macOS 14.2, *), !members.isEmpty,
               members.allSatisfy({ $0.isCurrent() }) else { throw InventoryError.incomplete }
@@ -230,14 +249,7 @@ final class OutputTap {
         var rateProperty = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         _ = AudioObjectSetPropertyData(device, &rateProperty, 0, nil, UInt32(MemoryLayout.size(ofValue: rate)), &rate)
-        var format = AudioStreamBasicDescription()
-        var size = UInt32(MemoryLayout.size(ofValue: format))
-        var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamFormat,
-            mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &format) == noErr,
-              format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate == 48000,
-              format.mChannelsPerFrame == 2, format.mBitsPerChannel == 32,
-              format.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { throw InventoryError.incomplete }
+        guard validFormat() else { throw InventoryError.incomplete }
 
         // Copy only bounded blocks out of the I/O callback. Never wait on the
         // publisher pipe here, including during shutdown and tap replacement.
@@ -375,6 +387,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor private var restarts = 0
     private var audioControl = false
     private var output: OutputTap?
+    private var formatChanged = false
+    @MainActor private var retryTapAfter = DispatchTime.now()
+    @MainActor private var missedCallbacks = 0
     private var audioProcesses = Set<Renderer>()
     var excludedIdentities = Set<ProcessIdentity>()
     var consecutiveRefreshErrors = 0
@@ -577,19 +592,80 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    @MainActor func installAudio(_ members: Set<Renderer>) throws {
-        setAudioGate(nil)
-        // No I/O callback waits on this queue. Drop the old tap before
-        // activating its replacement and ignore any packets it already queued.
-        samples.sync { output = nil }
-        if !members.isEmpty {
-            let tap = OutputTap()
-            try tap.start(members, samples: samples) { [weak self, weak tap] data in
-                guard let self, let tap, self.output === tap else { return }
-                self.consumeAudio(data)
+    // Only inventory queries have a short deadline. Starting CoreAudio may
+    // show an authorization dialog with no upper bound on response time.
+    @MainActor func currentRenderers(_ request: Request) async throws -> Set<Renderer> {
+        let timeout = DispatchWorkItem { fail() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: timeout)
+        defer { timeout.cancel() }
+        if let pid = request.pid, let created = request.created {
+            guard let info = processInfo(pid) else {
+                if kill(pid, 0) != 0 && errno == ESRCH { fail() }
+                throw InventoryError.incomplete
             }
-            samples.sync { output = tap }
+            if info.started != created { fail() }
         }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        return try audioFilter(request, content)
+    }
+
+    @MainActor func installAudio(_ members: Set<Renderer>, request: Request) async throws {
+        setAudioGate(nil)
+        samples.sync {
+            output = nil
+            formatChanged = false
+            receivedAudio = false
+        }
+        audioProcesses = []
+        missedCallbacks = 0
+        guard !members.isEmpty, DispatchTime.now() >= retryTapAfter else {
+            setAudioGate(0)
+            return
+        }
+
+        // No tap is authorized to forward PCM while permission is pending.
+        // Keep the publisher's muted watchdog alive independently of CoreAudio.
+        let heartbeat = DispatchSource.makeTimerSource(queue: samples)
+        heartbeat.schedule(deadline: .now() + 1, repeating: 1)
+        heartbeat.setEventHandler { [weak self] in
+            guard let self, self.muted else { return }
+            if getppid() == 1 { fail() }
+            self.writeAudioControl(nil)
+        }
+        heartbeat.resume()
+        defer { heartbeat.cancel() }
+        let tap = OutputTap()
+        let started = await withCheckedContinuation { continuation in
+            let setup = DispatchWorkItem { [self, tap] in
+                do {
+                    try tap.start(members, samples: samples) { [weak self, weak tap] data in
+                        guard let self, let tap, self.output === tap, !self.formatChanged else { return }
+                        guard tap.validFormat() else {
+                            self.formatChanged = true
+                            self.heldPCM.removeAll(keepingCapacity: true)
+                            self.writeAudioControl(nil)
+                            return
+                        }
+                        self.consumeAudio(data)
+                    }
+                    continuation.resume(returning: true)
+                } catch { continuation.resume(returning: false) }
+            }
+            DispatchQueue.global(qos: .userInitiated).async(execute: setup)
+        }
+        guard started else {
+            // Permission denied or device unavailable. Keep the video and
+            // retry quietly in case access or the output route changes.
+            retryTapAfter = .now() + 10
+            setAudioGate(0)
+            return
+        }
+        // Never activate a stale selection after a long permission prompt.
+        guard try await currentRenderers(request) == members else {
+            setAudioGate(0)
+            return
+        }
+        samples.sync { output = tap }
         audioProcesses = members
         setAudioGate(members.count)
     }
@@ -601,32 +677,22 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             defer { receivedAudio = false }
             return receivedAudio
         }
-        // A stalled ScreenCaptureKit request can keep emitting old samples.
-        // Bound the whole transaction independently of the PCM watchdog.
-        let timeout = DispatchWorkItem { fail() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: timeout)
-        defer { timeout.cancel() }
         do {
-            if let pid = request.pid, let created = request.created {
-                guard let info = processInfo(pid) else {
-                    if kill(pid, 0) != 0 && errno == ESRCH { fail() }
-                    throw InventoryError.incomplete
-                }
-                if info.started != created { fail() }
-            }
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-            let processes = try audioFilter(request, content)
-            if processes != audioProcesses || consecutiveRefreshErrors != 0 {
-                try installAudio(processes)
+            let processes = try await currentRenderers(request)
+            let active = processes.contains(where: { $0.hasOutput() })
+            missedCallbacks = !received && active ? missedCallbacks + 1 : 0
+            let invalid = samples.sync { formatChanged || output?.validFormat() == false }
+            if processes != audioProcesses || consecutiveRefreshErrors != 0 || invalid || missedCallbacks >= 2 {
+                try await installAudio(processes, request: request)
             } else {
-                // A tap on idle clients may have no I/O callbacks. Confirm
-                // liveness without synthesizing PCM or removing their taps.
-                let idle = !received && !processes.contains(where: { $0.hasOutput() })
                 samples.sync {
                     verifying = false
+                    guard !formatChanged else { return }
                     for packet in heldPCM { writePacket(packet) }
                     heldPCM.removeAll(keepingCapacity: true)
-                    if idle && !receivedAudio { writeAudioControl(processes.count) }
+                    // Idle clients and devices waiting for authorization may
+                    // not produce callbacks. A missing active tap is rebuilt.
+                    if !received && !receivedAudio { writeAudioControl(processes.count) }
                 }
             }
             consecutiveRefreshErrors = 0
@@ -641,19 +707,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             pinnedOwnerCreated = request.ownerCreated ?? processInfo(ownerPid)?.started
             guard pinnedOwnerCreated != nil else { fail() }
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-        let filter: SCContentFilter
         if audio {
             audioControl = request.audioControl == true
-            // Use the same bounded recovery for transient startup inventory
-            // failures as for later refreshes.
-            do { try installAudio(audioFilter(request, content)) }
-            catch {
-                setAudioGate(nil)
-                consecutiveRefreshErrors = 1
-            }
+            setAudioGate(0)
+            try await refreshAudio(request)
             return
-        } else if request.kind == "window" {
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let filter: SCContentFilter
+        if request.kind == "window" {
             guard let window = content.windows.first(where: {
                 $0.windowID == request.id
                     && (request.pid == nil || $0.owningApplication?.processID == request.pid)

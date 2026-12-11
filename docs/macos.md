@@ -55,6 +55,11 @@ eligible descendants of the shared window. When a process has launchd as its
 parent, PodeTelar checks the user’s launchd job list to distinguish a managed
 job from a helper left behind by an exited application. Unverifiable processes
 are omitted. Audio pauses while a narrower filter takes effect.
+When macOS asks to capture system audio, video continues while you decide.
+If access is denied, check System Settings → Privacy & Security → Screen &
+System Audio Recording. The app retries audio without restarting video.
+Changing the output format can briefly mute audio while the app rebuilds
+its private 48 kHz stereo device.
 Exclusion, actual output and physical A/V timing
 require separate measurements.
 

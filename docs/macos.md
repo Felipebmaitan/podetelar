@@ -25,9 +25,11 @@ this does not establish 4K120 or every M-series chip's performance.
 The Finder application launches a native GUI without a terminal. Its media UI
 has a nested application bundle so macOS can identify its window and permissions
 independently of the outer update/link host. Remembered Discord logins are
-stored in an owner-only (`0600`) file under
+stored in owner-only (`0600`) per-server files under
 `~/Library/Application Support/PodeTelar/credentials/` instead of the legacy
 login Keychain, avoiding repeated password prompts on ad-hoc signed updates.
+Users upgrading from a previous Keychain-backed build sign in once; the earlier
+server login expires after 30 days or can be revoked from the Discord dashboard.
 Launch Services
 routes `podetelar://` invitations through the app host and the authenticated
 local activation bridge. Screen sharing and screen subscriptions use explicit

@@ -42,9 +42,13 @@ Startup offers Discord sign-in alongside guest invitation entry. It defaults to
 (loopback HTTP is allowed for development). The native worker opens the system
 browser and polls with a random native-held proof. Only the PodeTelar credential
 is remembered locally: Windows Credential Manager on Windows, and an owner-only
-(`0600`) file inside `~/Library/Application Support/PodeTelar/credentials/` on
-macOS (avoiding repeated legacy Keychain prompts across ad-hoc signed updates).
-The backend origin
+(`0600`) per-server file inside `~/Library/Application Support/PodeTelar/credentials/`
+on macOS (avoiding repeated legacy Keychain prompts across ad-hoc signed updates).
+macOS users upgrading from a version that used the legacy login Keychain will need
+to sign in once after upgrading; their previous server-side login remains active
+until its 30-day expiry unless revoked earlier from the Discord dashboard (and any
+old `"PodeTelar Discord v1"` Keychain item can be removed manually in Keychain
+Access). The backend origin
 preference contains no token. Invitations to another backend use a guest identity
 and never receive that credential. Disconnect revokes the current server login
 and removes the stored entry, reporting storage/network failures.
@@ -61,7 +65,8 @@ as manage logins and accounts. Discord avatars use fixed CDN paths, bounded
 download size and concurrency, and an expiring memory cache.
 
 Windows OS credential round-trip tests exercise actual credential storage, and
-Unix/macOS tests verify private `0600` file storage, permissions, and symlink
-rejection. Synthetic API tests verify guild nickname selection, read-only
-identity and avatar moderation. Live Discord consent and bot member permissions
-still require platform checks.
+Unix/macOS tests verify descriptor-relative `0600` per-server file storage,
+ownership/permission checks, ACL stripping/rejection, and symlink rejection.
+Synthetic API tests verify guild nickname selection, read-only identity and avatar
+moderation. Live Discord consent and bot member permissions still require platform
+checks.

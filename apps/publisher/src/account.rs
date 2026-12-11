@@ -316,16 +316,27 @@ fn remove(server: &str) -> Result<()> {
 mod unix_store {
     use super::{Credential, valid_token};
     use anyhow::{Context, Result, ensure};
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
     use std::{
-        collections::BTreeMap,
-        fs::{DirBuilder, File, Permissions},
+        ffi::CString,
+        fs::{DirBuilder, File},
         io::{ErrorKind, Read, Write},
-        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+            unix::{ffi::OsStrExt, fs::DirBuilderExt},
+        },
         path::{Path, PathBuf},
     };
 
-    const CREDENTIALS_FILE: &str = "discord-login.json";
-    const MAX_CREDENTIALS_BYTES: u64 = 65536;
+    const MAX_CREDENTIALS_BYTES: u64 = 4096;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoredCredential {
+        server: String,
+        token: String,
+    }
 
     fn credentials_dir() -> Result<PathBuf> {
         crate::settings::app_dir()
@@ -333,110 +344,209 @@ mod unix_store {
             .context("Local credential storage unavailable.")
     }
 
-    fn ensure_private_dir(dir: &Path) -> Result<()> {
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => ensure!(
-                meta.file_type().is_dir(),
-                "Local credential storage directory is invalid."
-            ),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+    fn file_name(server: &str) -> Result<CString> {
+        let name = format!("discord-{:x}.json", Sha256::digest(server.as_bytes()));
+        CString::new(name).map_err(|_| anyhow::anyhow!("Invalid credential filename."))
+    }
+
+    fn path_cstring(path: &Path) -> Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| anyhow::anyhow!("Invalid local credential storage path."))
+    }
+
+    fn fstat_fd(fd: RawFd) -> Result<libc::stat> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        let rc = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+        ensure!(rc == 0, "Could not inspect local credential storage.");
+        Ok(unsafe { stat.assume_init() })
+    }
+
+    fn lock_dir(fd: RawFd) -> Result<()> {
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(());
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                anyhow::bail!("Could not lock local credential storage.");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_acl(fd: RawFd) -> Result<bool> {
+        const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+        const ACL_FIRST_ENTRY: libc::c_int = 0;
+        unsafe extern "C" {
+            fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+            fn acl_get_entry(
+                acl: *mut libc::c_void,
+                entry_id: libc::c_int,
+                entry_p: *mut *mut libc::c_void,
+            ) -> libc::c_int;
+            fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+        }
+        struct Acl(*mut libc::c_void);
+        impl Drop for Acl {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let _ = acl_free(self.0);
+                    }
+                }
+            }
+        }
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+                _ => anyhow::bail!("Could not inspect local credential ACL."),
+            };
+        }
+        let _guard = Acl(acl);
+        let mut entry: *mut libc::c_void = std::ptr::null_mut();
+        Ok(unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn has_acl(_fd: RawFd) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_acl(fd: RawFd) -> Result<()> {
+        if !has_acl(fd)? {
+            return Ok(());
+        }
+        const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+        unsafe extern "C" {
+            fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+            fn acl_set_fd_np(
+                fd: libc::c_int,
+                acl: *mut libc::c_void,
+                acl_type: libc::c_int,
+            ) -> libc::c_int;
+            fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+        }
+        struct Acl(*mut libc::c_void);
+        impl Drop for Acl {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let _ = acl_free(self.0);
+                    }
+                }
+            }
+        }
+        let empty = unsafe { acl_init(0) };
+        ensure!(!empty.is_null(), "Could not clear local credential ACL.");
+        let _guard = Acl(empty);
+        ensure!(
+            unsafe { acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) } == 0,
+            "Could not clear local credential ACL."
+        );
+        ensure!(!has_acl(fd)?, "Local credential ACL remained active.");
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn clear_acl(_fd: RawFd) -> Result<()> {
+        Ok(())
+    }
+
+    fn open_dir_nofollow(dir: &Path) -> Result<Option<OwnedFd>> {
+        let c_dir = path_cstring(dir)?;
+        let raw = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::NotFound {
+                return Ok(None);
+            }
+            anyhow::bail!("Could not access local credential storage.");
+        }
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
+    }
+
+    fn verify_owner_only(fd: RawFd, expected_type: libc::mode_t) -> Result<libc::stat> {
+        let stat = fstat_fd(fd)?;
+        let euid = unsafe { libc::geteuid() };
+        ensure!(
+            (stat.st_mode & libc::S_IFMT) == expected_type,
+            "Local credential storage entry has unexpected type."
+        );
+        ensure!(
+            stat.st_uid == euid,
+            "Local credential storage is not owned by the current user."
+        );
+        ensure!(
+            (stat.st_mode & 0o077) == 0,
+            "Local credential storage permissions are too broad."
+        );
+        ensure!(
+            !has_acl(fd)?,
+            "Local credential storage has unexpected ACL permissions."
+        );
+        Ok(stat)
+    }
+
+    fn open_private_dir_for_read(dir: &Path) -> Result<Option<OwnedFd>> {
+        let Some(dir_fd) = open_dir_nofollow(dir)? else {
+            return Ok(None);
+        };
+        verify_owner_only(dir_fd.as_raw_fd(), libc::S_IFDIR)?;
+        Ok(Some(dir_fd))
+    }
+
+    fn open_or_create_private_dir(dir: &Path) -> Result<OwnedFd> {
+        let dir_fd = match open_dir_nofollow(dir)? {
+            Some(fd) => fd,
+            None => {
                 if let Some(parent) = dir.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    std::fs::create_dir_all(parent).map_err(|_| {
+                        anyhow::anyhow!("Could not create local credential storage.")
+                    })?;
                 }
                 match DirBuilder::new().mode(0o700).create(dir) {
                     Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                        let meta = std::fs::symlink_metadata(dir)?;
-                        ensure!(
-                            meta.file_type().is_dir(),
-                            "Local credential storage directory is invalid."
-                        );
-                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                     Err(_) => anyhow::bail!("Could not create local credential storage."),
                 }
+                open_dir_nofollow(dir)?.context("Could not access local credential storage.")?
             }
-            Err(_) => anyhow::bail!("Could not access local credential storage."),
-        }
-        std::fs::set_permissions(dir, Permissions::from_mode(0o700))
-            .map_err(|_| anyhow::anyhow!("Could not secure local credential storage."))?;
-        Ok(())
-    }
-
-    fn read_store(dir: &Path) -> Result<Option<BTreeMap<String, String>>> {
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => ensure!(
-                meta.file_type().is_dir(),
-                "Local credential storage directory is invalid."
-            ),
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => anyhow::bail!("Could not access local credential storage."),
-        }
-        let path = dir.join(CREDENTIALS_FILE);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => anyhow::bail!("Could not read remembered Discord login."),
         };
+        let stat = fstat_fd(dir_fd.as_raw_fd())?;
+        let euid = unsafe { libc::geteuid() };
         ensure!(
-            meta.file_type().is_file(),
-            "Remembered Discord login file is invalid."
+            (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR && stat.st_uid == euid,
+            "Local credential storage directory is invalid."
         );
         ensure!(
-            meta.len() <= MAX_CREDENTIALS_BYTES,
-            "Remembered Discord login file is too large."
+            unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } == 0,
+            "Could not secure local credential storage."
         );
-        ensure!(
-            meta.permissions().mode() & 0o077 == 0,
-            "Remembered Discord login file permissions are too broad."
-        );
-        let file = File::open(&path)
-            .map_err(|_| anyhow::anyhow!("Could not read remembered Discord login."))?;
-        let opened = file
-            .metadata()
-            .map_err(|_| anyhow::anyhow!("Could not inspect remembered Discord login."))?;
-        ensure!(
-            opened.file_type().is_file()
-                && opened.dev() == meta.dev()
-                && opened.ino() == meta.ino()
-                && opened.permissions().mode() & 0o077 == 0
-                && opened.len() <= MAX_CREDENTIALS_BYTES,
-            "Remembered Discord login file changed unexpectedly."
-        );
-        let mut bytes = Vec::new();
-        file.take(MAX_CREDENTIALS_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| anyhow::anyhow!("Could not read remembered Discord login."))?;
-        ensure!(
-            bytes.len() <= MAX_CREDENTIALS_BYTES as usize,
-            "Remembered Discord login file is too large."
-        );
-        let map: BTreeMap<String, String> = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("Invalid remembered Discord login file."))?;
-        Ok(Some(map))
+        clear_acl(dir_fd.as_raw_fd())?;
+        verify_owner_only(dir_fd.as_raw_fd(), libc::S_IFDIR)?;
+        Ok(dir_fd)
     }
 
-    fn write_store(dir: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-        ensure_private_dir(dir)?;
-        let bytes = serde_json::to_vec(map)
-            .map_err(|_| anyhow::anyhow!("Could not encode remembered Discord login."))?;
-        ensure!(
-            bytes.len() <= MAX_CREDENTIALS_BYTES as usize,
-            "Remembered Discord login file is too large."
-        );
-        let mut file = tempfile::Builder::new()
-            .prefix(".discord-login-")
-            .tempfile_in(dir)
-            .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))?;
-        file.as_file()
-            .set_permissions(Permissions::from_mode(0o600))
-            .map_err(|_| anyhow::anyhow!("Could not secure remembered Discord login."))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| file.as_file().sync_all())
-            .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))?;
-        file.persist(dir.join(CREDENTIALS_FILE))
-            .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))?;
-        Ok(())
+    struct TempCleanup<'a> {
+        dir_fd: RawFd,
+        name: &'a CString,
+        armed: bool,
+    }
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                unsafe {
+                    let _ = libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+                }
+            }
+        }
     }
 
     pub(super) fn load_in(dir: &Path, server: &str) -> Result<Option<Credential>> {
@@ -444,16 +554,48 @@ mod unix_store {
             crate::admission::valid_server(server),
             "Invalid login server."
         );
-        let Some(map) = read_store(dir)? else {
+        let Some(dir_fd) = open_private_dir_for_read(dir)? else {
             return Ok(None);
         };
-        let Some(token) = map.get(server) else {
-            return Ok(None);
+        let name = file_name(server)?;
+        let raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
         };
-        ensure!(valid_token(token), "Invalid remembered login.");
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::NotFound {
+                return Ok(None);
+            }
+            anyhow::bail!("Could not read remembered Discord login.");
+        }
+        let file_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let stat = verify_owner_only(file_fd.as_raw_fd(), libc::S_IFREG)?;
+        ensure!(
+            stat.st_size >= 0 && (stat.st_size as u64) <= MAX_CREDENTIALS_BYTES,
+            "Remembered Discord login file is too large."
+        );
+        let mut bytes = Vec::new();
+        File::from(file_fd)
+            .take(MAX_CREDENTIALS_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("Could not read remembered Discord login."))?;
+        ensure!(
+            bytes.len() <= MAX_CREDENTIALS_BYTES as usize,
+            "Remembered Discord login file is too large."
+        );
+        let stored: StoredCredential = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid remembered Discord login file."))?;
+        ensure!(
+            stored.server == server && valid_token(&stored.token),
+            "Invalid remembered login."
+        );
         Ok(Some(Credential {
-            server: server.into(),
-            token: token.clone(),
+            server: stored.server,
+            token: stored.token,
         }))
     }
 
@@ -463,11 +605,79 @@ mod unix_store {
             "Invalid login server."
         );
         ensure!(valid_token(&credential.token), "Invalid remembered login.");
-        ensure_private_dir(dir)?;
-        let mut map = read_store(dir).ok().flatten().unwrap_or_default();
-        map.retain(|server, token| crate::admission::valid_server(server) && valid_token(token));
-        map.insert(credential.server.clone(), credential.token.clone());
-        write_store(dir, &map)
+        let bytes = serde_json::to_vec(&StoredCredential {
+            server: credential.server.clone(),
+            token: credential.token.clone(),
+        })
+        .map_err(|_| anyhow::anyhow!("Could not encode remembered Discord login."))?;
+        ensure!(
+            bytes.len() <= MAX_CREDENTIALS_BYTES as usize,
+            "Remembered Discord login file is too large."
+        );
+        let dir_fd = open_or_create_private_dir(dir)?;
+        lock_dir(dir_fd.as_raw_fd())?;
+        let final_name = file_name(&credential.server)?;
+
+        let mut tmp_name = None;
+        let mut tmp_fd = None;
+        for _ in 0..16 {
+            let candidate =
+                CString::new(format!(".discord-login-{:016x}.tmp", rand::random::<u64>()))
+                    .map_err(|_| anyhow::anyhow!("Invalid temporary credential filename."))?;
+            let raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    candidate.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw >= 0 {
+                tmp_name = Some(candidate);
+                tmp_fd = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != ErrorKind::AlreadyExists {
+                anyhow::bail!("Could not remember Discord login.");
+            }
+        }
+        let tmp_name = tmp_name.context("Could not allocate temporary credential file.")?;
+        let tmp_fd = tmp_fd.context("Could not allocate temporary credential file.")?;
+        let mut cleanup = TempCleanup {
+            dir_fd: dir_fd.as_raw_fd(),
+            name: &tmp_name,
+            armed: true,
+        };
+
+        ensure!(
+            unsafe { libc::fchmod(tmp_fd.as_raw_fd(), 0o600) } == 0,
+            "Could not secure remembered Discord login."
+        );
+        clear_acl(tmp_fd.as_raw_fd())?;
+        verify_owner_only(tmp_fd.as_raw_fd(), libc::S_IFREG)?;
+
+        let mut file = File::from(tmp_fd);
+        file.write_all(&bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))?;
+        drop(file);
+
+        let rc = unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                tmp_name.as_ptr(),
+                dir_fd.as_raw_fd(),
+                final_name.as_ptr(),
+            )
+        };
+        ensure!(rc == 0, "Could not remember Discord login.");
+        cleanup.armed = false;
+        Ok(())
     }
 
     pub(super) fn remove_in(dir: &Path, server: &str) -> Result<()> {
@@ -475,19 +685,22 @@ mod unix_store {
             crate::admission::valid_server(server),
             "Invalid login server."
         );
-        let Some(mut map) = read_store(dir)? else {
+        let Some(dir_fd) = open_dir_nofollow(dir)? else {
             return Ok(());
         };
-        map.remove(server);
-        if map.is_empty() {
-            match std::fs::remove_file(dir.join(CREDENTIALS_FILE)) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-                Err(_) => anyhow::bail!("Could not clear remembered Discord login."),
-            }
-        } else {
-            write_store(dir, &map)
+        let stat = fstat_fd(dir_fd.as_raw_fd())?;
+        let euid = unsafe { libc::geteuid() };
+        ensure!(
+            (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR && stat.st_uid == euid,
+            "Local credential storage directory is invalid."
+        );
+        lock_dir(dir_fd.as_raw_fd())?;
+        let name = file_name(server)?;
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+        if rc != 0 && std::io::Error::last_os_error().kind() != ErrorKind::NotFound {
+            anyhow::bail!("Could not clear remembered Discord login.");
         }
+        Ok(())
     }
 
     pub(super) fn load(server: &str) -> Result<Option<Credential>> {
@@ -500,6 +713,14 @@ mod unix_store {
 
     pub(super) fn remove(server: &str) -> Result<()> {
         remove_in(&credentials_dir()?, server)
+    }
+
+    #[cfg(test)]
+    pub(super) fn stored_path(dir: &Path, server: &str) -> PathBuf {
+        dir.join(format!(
+            "discord-{:x}.json",
+            Sha256::digest(server.as_bytes())
+        ))
     }
 }
 
@@ -602,8 +823,10 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o700);
-        let file = dir.join("discord-login.json");
-        let file_mode = std::fs::symlink_metadata(&file)
+        let file_one = unix_store::stored_path(&dir, server_one);
+        let file_two = unix_store::stored_path(&dir, server_two);
+        assert_ne!(file_one, file_two);
+        let file_mode = std::fs::symlink_metadata(&file_one)
             .unwrap()
             .permissions()
             .mode()
@@ -626,8 +849,14 @@ mod tests {
                 .is_none()
         );
 
-        unix_store::remove_in(&dir, server_one).unwrap();
-        assert!(unix_store::load_in(&dir, server_one).unwrap().is_none());
+        // A corrupt entry for one server never affects saving or reading another server.
+        std::fs::write(&file_one, b"{not json").unwrap();
+        assert!(unix_store::load_in(&dir, server_one).is_err());
+        let cred_three = Credential {
+            server: "https://three.example".into(),
+            token: "c".repeat(43),
+        };
+        unix_store::save_in(&dir, &cred_three).unwrap();
         assert_eq!(
             unix_store::load_in(&dir, server_two)
                 .unwrap()
@@ -635,8 +864,19 @@ mod tests {
                 .for_server(server_two),
             cred_two.for_server(server_two)
         );
+        assert_eq!(
+            unix_store::load_in(&dir, "https://three.example")
+                .unwrap()
+                .unwrap()
+                .for_server("https://three.example"),
+            cred_three.for_server("https://three.example")
+        );
+
+        unix_store::remove_in(&dir, server_one).unwrap();
+        assert!(!file_one.exists());
+        assert!(unix_store::load_in(&dir, server_one).unwrap().is_none());
         unix_store::remove_in(&dir, server_two).unwrap();
-        assert!(!file.exists());
+        assert!(!file_two.exists());
     }
     #[cfg(unix)]
     #[test]
@@ -651,10 +891,17 @@ mod tests {
             token: "a".repeat(43),
         };
         unix_store::save_in(&dir, &credential).unwrap();
-        let file = dir.join("discord-login.json");
+        let file = unix_store::stored_path(&dir, server);
 
+        // Broad file permissions are rejected on read.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(unix_store::load_in(&dir, server).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Broad directory permissions are rejected on read.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unix_store::load_in(&dir, server).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let target = root.path().join("outside.json");
         std::fs::write(&target, b"untouched").unwrap();
@@ -679,10 +926,58 @@ mod tests {
             Some(credential.token.as_str())
         );
 
-        // A symlinked credentials directory is rejected on both read and write.
+        // A symlinked credentials directory is rejected on read, write, and remove.
         let link_dir = root.path().join("link-credentials");
         std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
         assert!(unix_store::load_in(&link_dir, server).is_err());
         assert!(unix_store::save_in(&link_dir, &credential).is_err());
+        assert!(unix_store::remove_in(&link_dir, server).is_err());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_file_store_rejects_and_strips_acls() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("credentials");
+        let server = "https://acl.example";
+        let credential = Credential {
+            server: server.into(),
+            token: "b".repeat(43),
+        };
+        unix_store::save_in(&dir, &credential).unwrap();
+        let file = unix_store::stored_path(&dir, server);
+
+        // Adding an ACL to the file causes load to fail even with 0600 mode bits.
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(unix_store::load_in(&dir, server).is_err());
+
+        // Adding an ACL to the directory causes load to fail even with 0700 mode bits.
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["-N"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list,file_inherit,directory_inherit"])
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(unix_store::load_in(&dir, server).is_err());
+
+        // Saving strips ACLs on both the directory and the newly written file.
+        unix_store::save_in(&dir, &credential).unwrap();
+        assert_eq!(
+            unix_store::load_in(&dir, server)
+                .unwrap()
+                .unwrap()
+                .for_server(server),
+            Some(credential.token.as_str())
+        );
     }
 }

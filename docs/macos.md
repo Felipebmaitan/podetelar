@@ -46,9 +46,14 @@ transitions that preserve the window ID keeps the share alive while fitting
 resized frames into the negotiated stream (apps that replace the window with a
 separate fullscreen presentation window, such as Keynote or PowerPoint, are not
 followed automatically). Capture never opens a
-microphone. Desktop audio excludes PodeTelar, Discord, and their child
-processes; application/window audio uses ScreenCaptureKit filters and includes
-descendant processes of the shared window. Exclusion, actual output and physical A/V timing
+microphone. Desktop audio uses CoreAudio’s active output process list and
+excludes PodeTelar, Discord, and their child processes. Without a readable
+process list, the desktop mix stays silent. Window audio uses ScreenCaptureKit
+filters and includes eligible descendants of the shared window. When a process has launchd as its
+parent, PodeTelar checks the user’s launchd job list to distinguish a managed
+job from a helper left behind by an exited application. Unverifiable processes
+are omitted. Audio pauses while a narrower filter takes effect.
+Exclusion, actual output and physical A/V timing
 require separate measurements.
 
 Local media qualification used an Apple M5 Pro on macOS 27.0.1: actual display/window
@@ -106,9 +111,9 @@ ScreenCaptureKit behavior.
 `node --env-file=.env scripts/qualify-macos-capture.mjs` additionally creates an
 owned changing window and stereo source and requires real CoreAudio output.
 `node scripts/qualify-macos-exclusions.mjs` checks an initially quiet desktop,
-late application capture and excluded application launch/restart using distinct
-real tones. Run a release build first; this qualifier uses the development
-helper and release Rust binary.
+late application capture, excluded application launch/restart and a helper
+orphaned before discovery using distinct real tones. Set `MACOS_TEST_APP` for a
+packaged app or run a release build with a current development helper.
 
 For actual hardware AV1 receive qualification, create a local test fixture using
 an external FFmpeg build with SVT-AV1, then build the explicit qualification

@@ -1,12 +1,12 @@
 # Video quality and resource controls
 
-The Windows app keeps source resolution (up to 4K) and the FPS slider visible.
+The desktop app keeps source resolution (up to 4K) and the FPS slider visible.
 The default is Source at 60 FPS, with high-quality motion/detail presets and
 Automatic bitrate. Codec/hardware encoder and manual bitrate live in Advanced.
 The website handles invitations, access management and app downloads; it does not
 publish or play streams.
 
-Windows camera sharing has its own settings and defaults to 720p, 30 FPS and
+Camera sharing has its own settings and defaults to 720p, 30 FPS and
 Automatic bitrate. Choose 720p, 1080p or Source and 24, 30 or 60 FPS.
 Advanced camera settings offer a manual target from 0.5 to 8 Mbps.
 Automatic uses the negotiated codec, effective frame rate, and output pixel
@@ -29,7 +29,7 @@ the room's hardware codec negotiation and bitrate feedback. Camera outputs at
 
 ## Choosing a mode
 
-Resolution choices are 720p, 1080p, 1440p, 4K and Source. At selection time, each preserves the source aspect ratio and rounds down to even dimensions within the source size. The 4K ceiling is 3840×2160, or 2160×3840 in portrait orientation. Ultrawide sources fit inside that envelope. On Windows, subsequent monitor or window size changes fit into the existing stream resolution with black bars as needed. This keeps a share active when entering a fullscreen game that uses a different display mode. On macOS, shrinking below the selected dimensions stops sharing with an explanation. Windows window enumeration uses the visible DWM bounds.
+Resolution choices are 720p, 1080p, 1440p, 4K and Source. At selection time, each preserves the source aspect ratio and rounds down to even dimensions within the source size. The 4K ceiling is 3840×2160, or 2160×3840 in portrait orientation. Ultrawide sources fit inside that envelope. On Windows and macOS, subsequent monitor or window size changes fit into the existing stream resolution with black bars as needed. On macOS, fullscreen transitions that create a different window require selecting that new window. Windows window enumeration uses the visible DWM bounds.
 
 The visible FPS slider steps through 15, 24, 30, 60, 90 and 120 fps. Resolution options above the source are disabled. The selected hardware factory's NV12/D3D11 sink caps must accept the dimensions/FPS before capture starts.
 

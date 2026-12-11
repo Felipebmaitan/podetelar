@@ -696,6 +696,10 @@ impl Encoding {
     }
 
     fn check_bus(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(capture) = &self._capture {
+            capture.check()?;
+        }
         if let Some(bus) = self.pipeline.bus() {
             while let Some(message) = bus.pop() {
                 match message.view() {

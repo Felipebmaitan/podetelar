@@ -449,9 +449,13 @@ impl Drop for Capture {
 impl Capture {
     // The upper word changes at every filter boundary, even if the count
     // stays constant. Offset tags let the consumer discard queued old PCM.
-    pub fn audio_inventory(&self) -> (u64, usize) {
+    pub fn audio_inventory(&self) -> (u64, Option<usize>) {
         let state = self.audio_inventory.load(Ordering::Acquire);
-        (state >> 32, state as u32 as usize)
+        let count = state as u32;
+        (
+            state >> 32,
+            (count != 0x7fff_ffff).then_some(count as usize),
+        )
     }
 
     pub fn attach(
@@ -539,6 +543,22 @@ pub(crate) enum VideoCapture {
     },
 }
 
+impl VideoCapture {
+    pub fn check(&self) -> Result<()> {
+        // imagefreeze keeps producing samples even after upstream EOS.
+        if let Self::Screen { _capture: capture } = self {
+            ensure!(
+                capture
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| !reader.is_finished()),
+                "The capture source ended."
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn video(
     pipeline: &gst::Pipeline,
     source: &Source,
@@ -603,6 +623,25 @@ pub fn input(source: &Source) -> Result<gst::Element> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ended_screen_helper_is_detected_independently_of_frozen_frames() {
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let reader = std::thread::spawn(|| {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !reader.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let capture = VideoCapture::Screen {
+            _capture: Capture {
+                child,
+                reader: Some(reader),
+                audio_inventory: Arc::default(),
+            },
+        };
+        assert!(capture.check().is_err());
+    }
 
     #[test]
     fn resolve_helper_selects_outer_bundle_helper_instead_of_self() {

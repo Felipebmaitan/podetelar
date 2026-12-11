@@ -349,11 +349,17 @@ pub fn run(
                         source.clear_buffer();
                     }
                     generation = current;
-                    counters.applications = applications;
-                    // A muted retry is alive but intentionally emits no PCM.
-                    if applications == 0 {
-                        last_frame = Instant::now();
-                    }
+                    counters.applications = applications.unwrap_or_default();
+                    last_frame = Instant::now();
+                }
+                // Muted recovery is bounded by the helper's own wall-clock
+                // deadline and retry limit. A valid empty mix still has PCM.
+                if applications.is_none() {
+                    ensure!(
+                        last_frame.elapsed() < Duration::from_secs(5),
+                        "Audio refresh timed out."
+                    );
+                    continue;
                 }
             }
             let Some(sample) = sample else {

@@ -137,6 +137,37 @@ func launchRoots() throws -> Set<ProcessIdentity> {
     return Set(roots)
 }
 
+// Keep idle and unrelated hosts out of the desktop filter. A broad list of
+// running applications can pick up audio from a newly launched helper.
+func activeRenderers() throws -> Set<ProcessIdentity> {
+    var property = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    // Older systems without a CoreAudio process inventory must not switch
+    // to an unfiltered desktop mix.
+    guard AudioObjectHasProperty(system, &property) else { return [] }
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr, size <= 1024*1024 else { throw InventoryError.incomplete }
+    let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
+    guard size > 0 else { return [] }
+    guard size.isMultiple(of: stride) else { throw InventoryError.incomplete }
+    var processes = [AudioObjectID](repeating: 0, count: Int(size / stride))
+    guard processes.withUnsafeMutableBytes({ AudioObjectGetPropertyData(system, &property, 0, nil, &size, $0.baseAddress!) }) == noErr else { throw InventoryError.incomplete }
+    var result = Set<ProcessIdentity>()
+    for object in processes.prefix(Int(size / stride)) {
+        var length = UInt32(MemoryLayout<Int32>.size)
+        var running: UInt32 = 0
+        property.mSelector = kAudioProcessPropertyIsRunningOutput
+        guard AudioObjectGetPropertyData(object, &property, 0, nil, &length, &running) == noErr, running != 0 else { continue }
+        var pid: Int32 = 0
+        property.mSelector = kAudioProcessPropertyPID
+        if AudioObjectGetPropertyData(object, &property, 0, nil, &length, &pid) == noErr,
+           let info = processInfo(pid) {
+            result.insert(ProcessIdentity(pid: pid, started: info.started))
+        }
+    }
+    return result
+}
+
 func evaluateAncestry(
     for pid: Int32,
     initialInfo: (ppid: Int32, started: UInt64),
@@ -236,6 +267,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
     private let samples = DispatchQueue(label: "app.podetelar.capture")
     private var muted = false
+    private var emptyMix = false
+    private var verifying = false
+    private var heldPCM: [Data] = []
+    @MainActor private var interrupted = false
+    @MainActor private var restarting = false
+    @MainActor private var restarts = 0
     private var audioControl = false
     private var resumeAfter = CMTime.invalid
     var audioProcesses: [ProcessIdentity] = []
@@ -247,8 +284,49 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let audio: Bool
     init(audio: Bool) { self.audio = audio }
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        FileHandle.standardError.write(Data("macOS stream stopped with code \((error as NSError).code)\n".utf8)); fail()
+        // Minimizing a window can interrupt the WindowServer connection.
+        // Never restart user-stopped, revoked, or otherwise failed captures.
+        let reason = error as NSError
+        guard !audio, reason.domain == SCStreamErrorDomain, reason.code == -3805 else { fail() }
+        Task { @MainActor in
+            guard self.stream === stream else { return }
+            self.interrupted = true
+        }
     }
+
+    @MainActor func recoverWindow(_ request: Request) async throws {
+        guard interrupted || restarting else { return }
+        guard request.kind == "window", let pid = request.pid, let id = request.id else { fail() }
+        let timeout = DispatchWorkItem { fail() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: timeout)
+        defer { timeout.cancel() }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        guard let window = content.windows.first(where: {
+            $0.windowID == id && $0.owningApplication?.processID == pid
+        }) else { fail() }
+        guard window.isOnScreen else {
+            restarts = 0
+            return
+        }
+        if restarting && !interrupted {
+            if samples.sync(execute: { deliveredFrame }) {
+                restarting = false
+                restarts = 0
+                return
+            }
+            if restarts >= 3 { fail() }
+            restarts += 1
+            return
+        }
+        guard restarts < 3 else { fail() }
+        restarts += 1
+        interrupted = false
+        restarting = true
+        samples.sync { deliveredFrame = false }
+        try await start(request)
+    }
+
+    private var deliveredFrame = false
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard sample.isValid else { return }
         var data = Data()
@@ -341,6 +419,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         } else { return }
         guard data.count <= 3840 * 2160 * 4 else { fail() }
+        if audio && emptyMix { data.resetBytes(in: 0..<data.count) }
+        if audio && verifying {
+            // Bound the hold to a few normal 10 ms packets. Never publish
+            // unverified PCM during a slow or stalled inventory query.
+            if heldPCM.count < 8 && data.count <= 8192 { heldPCM.append(data) }
+            return
+        }
+        if !audio { deliveredFrame = true }
+        writePacket(data)
+    }
+    private func writePacket(_ data: Data) {
         var size = UInt32(data.count).littleEndian
         do {
             try withUnsafeBytes(of: &size) { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
@@ -352,10 +441,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     // audio probes receive only PCM packets.
     @MainActor func setAudioGate(_ count: Int?) {
         samples.sync {
+            verifying = false
+            heldPCM.removeAll(keepingCapacity: true)
             muted = count == nil
+            emptyMix = count == 0
             if !muted { resumeAfter = CMClockGetTime(CMClockGetHostTimeClock()) }
             guard audioControl else { return }
-            var header = (0x80000000 | UInt32(count ?? 0)).littleEndian
+            var header = (count.map { 0x80000000 | UInt32($0) } ?? UInt32.max).littleEndian
             do {
                 try withUnsafeBytes(of: &header) { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
             } catch { fail() }
@@ -426,10 +518,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         } else {
-            // Positive membership prevents newly launched excluded applications
-            // from leaking audio before the next inventory refresh.
+            let renderers = try activeRenderers()
             for candidate in content.applications {
-                if let identity = eligibleIdentity(candidate) {
+                if let identity = eligibleIdentity(candidate), renderers.contains(identity) {
                     chosenApps.append(candidate)
                     chosenIdentities.append(identity)
                 }
@@ -443,6 +534,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     @MainActor func refreshAudio(_ request: Request) async throws {
         guard audio, let stream else { return }
+        samples.sync { verifying = true }
         // A stalled ScreenCaptureKit request can keep emitting old samples.
         // Bound the whole transaction independently of the PCM watchdog.
         let timeout = DispatchWorkItem { fail() }
@@ -459,10 +551,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             let (filter, processes) = try audioFilter(request, content)
             if processes != audioProcesses || consecutiveRefreshErrors != 0 {
-                if !Set(audioProcesses).isSubset(of: processes) { setAudioGate(nil) }
+                setAudioGate(nil)
                 try await stream.updateContentFilter(filter)
                 audioProcesses = processes
                 setAudioGate(processes.count)
+            } else {
+                samples.sync {
+                    verifying = false
+                    for packet in heldPCM { writePacket(packet) }
+                    heldPCM.removeAll(keepingCapacity: true)
+                }
             }
             consecutiveRefreshErrors = 0
         } catch {
@@ -493,8 +591,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             filter = SCContentFilter(display: display, excludingWindows: [])
         }
         let config = SCStreamConfiguration()
-        targetWidth = audio ? 16 : max(2, min(3840, request.width ?? 1920))
-        targetHeight = audio ? 16 : max(2, min(2160, request.height ?? 1080))
+        // Match the publisher's orientation-independent 4K envelope. A silent
+        // clamp changes the packet length and breaks the fixed-size BGRA pipe.
+        targetWidth = audio ? 16 : (request.width ?? 1920)
+        targetHeight = audio ? 16 : (request.height ?? 1080)
+        guard (2...3840).contains(max(targetWidth, targetHeight)),
+              (2...2160).contains(min(targetWidth, targetHeight)) else { fail() }
         config.width = targetWidth
         config.height = targetHeight
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(audio ? 1 : max(1, min(120, request.fps ?? 60))))
@@ -607,6 +709,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         while getppid() != 1 {
             try await Task.sleep(nanoseconds: 1_000_000_000)
             try await capture.refreshAudio(request)
+            try await capture.recoverWindow(request)
             withExtendedLifetime(capture) {}
         }
     }

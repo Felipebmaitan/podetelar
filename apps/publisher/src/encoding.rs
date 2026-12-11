@@ -103,7 +103,7 @@ impl CameraFeed {
 // Owns the native pipeline. Every return/error path transitions it to NULL.
 pub struct Encoding {
     #[cfg(target_os = "macos")]
-    _capture: Option<crate::macos::Capture>,
+    _capture: Option<crate::macos::VideoCapture>,
     pipeline: gst::Pipeline,
     sink: AppSink,
     encoder: gst::Element,
@@ -113,6 +113,8 @@ pub struct Encoding {
     epoch_us: i64,
     capture: Source,
     preview_sink: AppSink,
+    screen_demand: Option<Arc<AtomicBool>>,
+    raw_frame_seen: Arc<AtomicBool>,
     previews: Latest,
     pub camera_feed: Option<Arc<CameraFeed>>,
     rate: RateControl,
@@ -126,6 +128,30 @@ impl Drop for Encoding {
 
 fn nvenc_vbv_kbits(requested_bps: u64, fps: u32) -> u32 {
     requested_bps.div_ceil(u64::from(fps) * 1000) as u32
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_frames(source: &Source, mode: Mode) -> String {
+    let Mode {
+        width, height, fps, ..
+    } = mode;
+    let output =
+        format!("video/x-raw(memory:D3D11Memory),format=NV12,width={width},height={height}");
+    let rate = format!("videorate drop-only=true max-rate={fps}");
+    if matches!(source.target, Target::Window { .. } | Target::Monitor(_)) {
+        // Fullscreen can change the capture dimensions while sharing. Fit each
+        // new texture into the negotiated stream before retaining it for static scenes.
+        format!(
+            "d3d11convert add-borders=true ! {output},pixel-aspect-ratio=1/1,framerate={fps}/1 ! imagefreeze is-live=true allow-replace=true ! {rate} ! {output},framerate={fps}/1"
+        )
+    } else {
+        let upload = if source.is_camera() {
+            "d3d11upload ! "
+        } else {
+            ""
+        };
+        format!("{rate} ! {upload}d3d11convert ! {output},framerate={fps}/1")
+    }
 }
 
 impl Encoding {
@@ -153,7 +179,15 @@ impl Encoding {
         stop: &AtomicBool,
         rate: RateControl,
     ) -> Result<Self> {
-        Self::start_with_preview(source, encoder, mode, stop, rate, preview::Capture::new())
+        Self::start_with_preview(
+            source,
+            encoder,
+            mode,
+            stop,
+            rate,
+            preview::Capture::new(),
+            None,
+        )
     }
     pub fn start_with_preview(
         source: &Source,
@@ -162,6 +196,7 @@ impl Encoding {
         stop: &AtomicBool,
         rate: RateControl,
         preview: preview::Capture,
+        screen_demand: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         ensure!(!stop.load(Ordering::Acquire), "Capture was cancelled.");
         ensure!(
@@ -201,15 +236,8 @@ impl Encoding {
             ),
         };
         // Only allowlisted factory names and bounded numeric settings enter this pipeline.
-        // WGC can stop delivering buffers while a window is unchanged. Retain the
-        // latest GPU texture and clock its output so a late viewer can request a
-        // fresh keyframe even on a static scene. ANY caps preserve D3D11 memory.
         #[cfg(not(target_os = "macos"))]
-        let cadence = if matches!(source.target, Target::Window { .. } | Target::MonitorWgc(_)) {
-            "imagefreeze is-live=true allow-replace=true ! "
-        } else {
-            ""
-        };
+        let frames = gpu_frames(source, mode);
         #[cfg(not(target_os = "macos"))]
         let camera_decode = match &source.target {
             #[cfg(windows)]
@@ -224,12 +252,6 @@ impl Encoding {
             _ => "",
         };
         #[cfg(not(target_os = "macos"))]
-        let upload = if source.is_camera() {
-            "d3d11upload ! "
-        } else {
-            ""
-        };
-        #[cfg(not(target_os = "macos"))]
         let camera_view = if source.is_camera() {
             " raw. ! queue name=camera_view_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert add-borders=true ! video/x-raw(memory:D3D11Memory),format=RGBA,width=640,height=360 ! d3d11download ! video/x-raw,format=RGBA ! appsink name=camera_view max-buffers=1 drop=true sync=false async=false wait-on-eos=false enable-last-sample=false"
         } else {
@@ -237,19 +259,29 @@ impl Encoding {
         };
         #[cfg(not(target_os = "macos"))]
         let processing = format!(
-            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {camera_decode}{cadence}videorate drop-only=true max-rate={} ! {upload}d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,width={},height={},framerate={}/1 ! clocksync ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} gop-size={} ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert add-borders=true ! video/x-raw(memory:D3D11Memory),format=NV12,width=960,height=540 ! d3d11download ! video/x-raw,format=NV12 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
-            mode.fps,
-            mode.width,
-            mode.height,
-            mode.fps,
+            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {camera_decode}{frames} ! clocksync ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} gop-size={} ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert add-borders=true ! video/x-raw(memory:D3D11Memory),format=NV12,width=960,height=540 ! d3d11download ! video/x-raw,format=NV12 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
             encoder.factory,
             rate.effective(None) / 1000,
             mode.fps
         );
         #[cfg(target_os = "macos")]
+        let (cadence, camera_view) = if source.is_camera() {
+            (
+                "videorate max-duplication-time=100000000".to_owned(),
+                " raw. ! queue name=camera_view_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=RGBA,width=640,height=360 ! appsink name=camera_view max-buffers=1 drop=true sync=false async=false wait-on-eos=false enable-last-sample=false",
+            )
+        } else {
+            (
+                format!(
+                    "imagefreeze is-live=true allow-replace=true ! videorate drop-only=true max-rate={}",
+                    mode.fps
+                ),
+                "",
+            )
+        };
+        #[cfg(target_os = "macos")]
         let processing = format!(
-            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! imagefreeze is-live=true allow-replace=true ! videorate drop-only=true max-rate={} ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=NV12,width={},height={},framerate={}/1 ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} max-keyframe-interval={} realtime=true allow-frame-reordering=false ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoscale add-borders=true ! video/x-raw,width=960,height=540 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false",
-            mode.fps,
+            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {cadence} ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=NV12,width={},height={},framerate={}/1 ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} max-keyframe-interval={} realtime=true allow-frame-reordering=false ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoscale add-borders=true ! video/x-raw,width=960,height=540 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
             mode.width,
             mode.height,
             mode.fps,
@@ -274,12 +306,13 @@ impl Encoding {
                 .property("is-live", true)
                 .build()
                 .context("GPU test source is unavailable.")?,
-            Target::Monitor(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+            Target::MonitorDxgi(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+                .property_from_str("capture-api", "dxgi")
                 .property("monitor-handle", handle)
                 .property("show-cursor", true)
                 .build()
                 .context("Monitor capture is unavailable.")?,
-            Target::MonitorWgc(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
+            Target::Monitor(handle) => gst::ElementFactory::make("d3d11screencapturesrc")
                 .property_from_str("capture-api", "wgc")
                 .property("monitor-handle", handle)
                 .property("show-cursor", true)
@@ -375,6 +408,26 @@ impl Encoding {
             .context("Missing encoded frame sink.")?
             .downcast::<AppSink>()
             .map_err(|_| anyhow::anyhow!("Invalid frame sink."))?;
+        // Keep the publication and preview branch live while dropping frames
+        // before the encoder queue. The branch must not wait for video preroll.
+        let raw_frame_seen = Arc::new(AtomicBool::new(false));
+        if let Some(demand) = &screen_demand {
+            sink.set_property("async", false);
+            let demand = demand.clone();
+            let seen = raw_frame_seen.clone();
+            pipeline
+                .by_name("encoder_queue")
+                .and_then(|queue| queue.static_pad("sink"))
+                .context("Missing screen encoder gate.")?
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    seen.store(true, Ordering::Relaxed);
+                    if demand.load(Ordering::Acquire) {
+                        gst::PadProbeReturn::Ok
+                    } else {
+                        gst::PadProbeReturn::Drop
+                    }
+                });
+        }
         let gate = preview.gate;
         pipeline
             .by_name("preview_gate")
@@ -414,6 +467,8 @@ impl Encoding {
             epoch_us,
             capture: source.clone(),
             preview_sink,
+            screen_demand,
+            raw_frame_seen,
             previews: preview.latest,
             camera_feed,
             rate,
@@ -426,7 +481,13 @@ impl Encoding {
         let started = Instant::now();
         while !stop.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(8) {
             encoding.check_bus()?;
-            if let Some(sample) = encoding
+            if encoding.screen_demand.is_some() {
+                if encoding.raw_frame_seen.load(Ordering::Relaxed) {
+                    encoding.validate_dimensions()?;
+                    return Ok(encoding);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            } else if let Some(sample) = encoding
                 .sink
                 .try_pull_sample(gst::ClockTime::from_mseconds(50))
             {
@@ -435,7 +496,7 @@ impl Encoding {
                 return Ok(encoding);
             }
         }
-        bail!("Capture was cancelled or the hardware encoder did not produce a frame.")
+        bail!("Capture was cancelled or the source did not produce a frame.")
     }
 
     fn check_bus(&self) -> Result<()> {
@@ -454,8 +515,20 @@ impl Encoding {
     }
 
     fn validate_dimensions(&self) -> Result<()> {
+        // Windows Graphics Capture fits resized input into the existing stream.
+        #[cfg(not(target_os = "macos"))]
+        if matches!(
+            self.capture.target,
+            Target::Window { .. } | Target::Monitor(_)
+        ) {
+            return Ok(());
+        }
+
         #[cfg(target_os = "macos")]
-        if !matches!(self.capture.target, Target::Pattern) {
+        if matches!(
+            self.capture.target,
+            Target::Window { .. } | Target::Monitor(_)
+        ) {
             let actual = crate::macos::enumerate()
                 .into_iter()
                 .find(|source| source.info.id == self.capture.info.id)
@@ -503,6 +576,8 @@ impl Encoding {
         let started = Instant::now();
         let mut last_frame = Instant::now();
         let mut last_report = Instant::now();
+        let mut last_raw_frame = Instant::now();
+        let mut was_sending = false;
         let mut counters = Metrics {
             encoder_bitrate: self.encoder.property::<u32>("bitrate") as u64 * 1000,
             ..Default::default()
@@ -521,6 +596,7 @@ impl Encoding {
         let mut first_feedback = false;
         let mut last_rate_update = Instant::now();
         let mut reported_bytes = 0;
+        let mut reported_frames = 0;
         let mut waiting_for_key = true;
         let mut last_key_request = Instant::now() - Duration::from_secs(1);
         while !stop.load(Ordering::Acquire) {
@@ -539,8 +615,25 @@ impl Encoding {
                     bytes: bytes.to_vec(),
                 });
             }
-            if let Some(source) = &source {
+            let sending = self
+                .screen_demand
+                .as_ref()
+                .is_none_or(|demand| demand.load(Ordering::Acquire));
+            if self.raw_frame_seen.swap(false, Ordering::Relaxed) {
+                last_raw_frame = Instant::now();
+            }
+            if !sending {
+                ensure!(
+                    last_raw_frame.elapsed() < Duration::from_secs(8),
+                    "Capture stopped producing frames."
+                );
+                last_frame = Instant::now();
+                waiting_for_key = true;
+            }
+            let resumed = sending && !was_sending;
+            if sending && let Some(source) = &source {
                 if source.take_keyframe_request()
+                    || resumed
                     || (waiting_for_key && last_key_request.elapsed() >= Duration::from_millis(500))
                 {
                     keyframe_count += 1;
@@ -552,19 +645,23 @@ impl Encoding {
                     feedback = Some(target.target_bitrate_bps);
                 }
             }
+            was_sending = sending;
             counters.congestion_bps = feedback;
             let requested = self.rate.requested();
             let user_changed =
                 counters.requested_bitrate != 0 && requested != counters.requested_bitrate;
-            if nvenc_vbv && (user_changed || counters.requested_bitrate == 0) {
+            if sending && nvenc_vbv && (resumed || user_changed || counters.requested_bitrate == 0)
+            {
                 let buffer_kbits = nvenc_vbv_kbits(requested, self.mode.fps);
                 if self.encoder.property::<u32>("vbv-buffer-size") != buffer_kbits {
                     self.encoder.set_property("vbv-buffer-size", buffer_kbits);
                 }
             }
-            if first_feedback
-                || requested != counters.requested_bitrate
-                || last_rate_update.elapsed() >= Duration::from_secs(1)
+            if sending
+                && (resumed
+                    || first_feedback
+                    || requested != counters.requested_bitrate
+                    || last_rate_update.elapsed() >= Duration::from_secs(1))
             {
                 // AMF can internally reconfigure on property changes. Coalesce
                 // periodic BWE updates; user edits and first feedback apply now.
@@ -584,7 +681,7 @@ impl Encoding {
                 first_feedback = false;
             }
             counters.requested_bitrate = requested;
-            if user_changed {
+            if sending && user_changed {
                 // A hardware reconfiguration can change codec headers. Resume
                 // on a fresh self-contained frame instead of feeding old queued
                 // reference frames across the live edit to the decoder.
@@ -597,60 +694,68 @@ impl Encoding {
                 .first
                 .take()
                 .or_else(|| self.sink.try_pull_sample(gst::ClockTime::from_mseconds(50)));
-            let Some(sample) = sample else {
+            if let Some(sample) = sample.filter(|_| {
+                sending
+                    && self
+                        .screen_demand
+                        .as_ref()
+                        .is_none_or(|demand| demand.load(Ordering::Acquire))
+            }) {
+                last_frame = Instant::now();
+                let buffer = sample
+                    .buffer()
+                    .context("Encoder returned an empty buffer.")?;
+                let payload = buffer
+                    .map_readable()
+                    .context("Could not read encoded GPU output.")?;
+                let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                counters.frames += 1;
+                counters.bytes += payload.len() as u64;
+                if let Some(source) = &source
+                    && (key || !waiting_for_key)
+                {
+                    let timestamp_us = self.epoch_us.saturating_add(
+                        buffer
+                            .pts()
+                            .or(buffer.dts())
+                            .map(|pts| pts.useconds())
+                            .unwrap_or_else(|| started.elapsed().as_micros() as u64)
+                            .min(i64::MAX as u64) as i64,
+                    );
+                    let accepted = source.capture_encoded_frame(&EncodedVideoFrame {
+                        codec: match self.codec {
+                            Codec::Av1 => EncodedVideoCodec::AV1,
+                            Codec::H265 => EncodedVideoCodec::H265,
+                            Codec::H264 => EncodedVideoCodec::H264,
+                        },
+                        payload: &payload,
+                        timestamp_us,
+                        frame_type: if key {
+                            EncodedFrameType::Key
+                        } else {
+                            EncodedFrameType::Delta
+                        },
+                        resolution: VideoResolution {
+                            width: self.mode.width,
+                            height: self.mode.height,
+                        },
+                        frame_metadata: None,
+                    });
+                    waiting_for_key = !accepted;
+                    if accepted {
+                        counters.accepted += 1;
+                    }
+                }
+            } else if sending {
                 ensure!(
                     last_frame.elapsed() < Duration::from_secs(8),
                     "Capture stopped producing frames."
                 );
-                continue;
-            };
-            last_frame = Instant::now();
-            let buffer = sample
-                .buffer()
-                .context("Encoder returned an empty buffer.")?;
-            let payload = buffer
-                .map_readable()
-                .context("Could not read encoded GPU output.")?;
-            let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-            counters.frames += 1;
-            counters.bytes += payload.len() as u64;
-            if let Some(source) = &source
-                && (key || !waiting_for_key)
-            {
-                let timestamp_us = self.epoch_us.saturating_add(
-                    buffer
-                        .pts()
-                        .or(buffer.dts())
-                        .map(|pts| pts.useconds())
-                        .unwrap_or_else(|| started.elapsed().as_micros() as u64)
-                        .min(i64::MAX as u64) as i64,
-                );
-                let accepted = source.capture_encoded_frame(&EncodedVideoFrame {
-                    codec: match self.codec {
-                        Codec::Av1 => EncodedVideoCodec::AV1,
-                        Codec::H265 => EncodedVideoCodec::H265,
-                        Codec::H264 => EncodedVideoCodec::H264,
-                    },
-                    payload: &payload,
-                    timestamp_us,
-                    frame_type: if key {
-                        EncodedFrameType::Key
-                    } else {
-                        EncodedFrameType::Delta
-                    },
-                    resolution: VideoResolution {
-                        width: self.mode.width,
-                        height: self.mode.height,
-                    },
-                    frame_metadata: None,
-                });
-                waiting_for_key = !accepted;
-                if accepted {
-                    counters.accepted += 1;
-                }
             }
             counters.elapsed_seconds = started.elapsed().as_secs_f64();
-            counters.fps = counters.frames as f64 / started.elapsed().as_secs_f64().max(0.001);
+            if self.screen_demand.is_none() {
+                counters.fps = counters.frames as f64 / counters.elapsed_seconds.max(0.001);
+            }
             if last_report.elapsed() >= Duration::from_millis(500) {
                 ensure!(
                     sources::validate(&self.capture),
@@ -660,7 +765,12 @@ impl Encoding {
                 counters.encoded_bps = ((counters.bytes - reported_bytes) as f64 * 8.0
                     / last_report.elapsed().as_secs_f64())
                     as u64;
+                if self.screen_demand.is_some() {
+                    counters.fps = (counters.frames - reported_frames) as f64
+                        / last_report.elapsed().as_secs_f64();
+                }
                 reported_bytes = counters.bytes;
+                reported_frames = counters.frames;
                 if self.rate.diagnostic_enabled.load(Ordering::Relaxed) {
                     counters.capture_queue_frames = self
                         .pipeline
@@ -762,6 +872,85 @@ mod camera_view_tests {
             );
             ensure!(wait_for_frame().is_some(), "Camera view did not resume");
             Ok(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+}
+
+#[cfg(all(test, windows))]
+mod screen_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Requires the Windows D3D11 runtime; run explicitly on local hardware"]
+    fn capture_resize_fits_new_frames_into_the_existing_stream() -> Result<()> {
+        gst::init()?;
+        let source = Source {
+            target: Target::Monitor(0),
+            ..crate::sources::fixture()
+        };
+        let frames = gpu_frames(
+            &source,
+            Mode {
+                width: 640,
+                height: 360,
+                fps: 30,
+                bitrate: 1_000_000,
+            },
+        );
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc is-live=true pattern=white ! capsfilter name=geometry ! d3d11upload ! {frames} ! d3d11download ! video/x-raw,format=NV12 ! appsink name=sink max-buffers=1 drop=true sync=false"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .expect("Resize test pipeline");
+        let geometry = pipeline.by_name("geometry").context("Resize test caps")?;
+        let sink = pipeline
+            .by_name("sink")
+            .and_downcast::<AppSink>()
+            .context("Resize test sink")?;
+        let set_dimensions = |width, height| {
+            geometry.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", width)
+                    .field("height", height)
+                    .build(),
+            );
+        };
+        set_dimensions(640, 360);
+        let result = (|| -> Result<()> {
+            pipeline.set_state(gst::State::Playing)?;
+            let check_frame = |pillarboxed: bool| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(50))
+                    else {
+                        continue;
+                    };
+                    let info = gstreamer_video::VideoInfo::from_caps(
+                        sample.caps().context("Resize test output caps")?,
+                    )?;
+                    ensure!(
+                        (info.width(), info.height()) == (640, 360),
+                        "Output size changed"
+                    );
+                    let pixels = sample
+                        .buffer()
+                        .context("Resize test frame")?
+                        .map_readable()?;
+                    let middle = info.stride()[0] as usize * 180;
+                    if pixels[middle + 320] > 200 && (pixels[middle + 16] < 32) == pillarboxed {
+                        return Ok(());
+                    }
+                }
+                bail!("Expected resized pixels and borders in the stream frame");
+            };
+            check_frame(false)?;
+            set_dimensions(320, 240);
+            check_frame(true)?;
+            set_dimensions(640, 360);
+            check_frame(false)
         })();
         pipeline.set_state(gst::State::Null)?;
         result

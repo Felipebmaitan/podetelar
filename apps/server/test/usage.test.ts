@@ -7,6 +7,46 @@ import { Usage, parseUsageMetrics } from "../src/usage.js";
 import { Rooms } from "../src/rooms.js";
 import { backupRooms } from "../src/backup.js";
 
+test("a departed screen upload retains its PC grouping when only quality was sampled", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "podetelar-usage-"));
+  const path = join(dir, "test.db");
+  let now = Date.UTC(2026, 10, 9, 12, 0, 5);
+  const rooms = new Rooms(path, () => now);
+  const usage = new Usage(path, "http://127.0.0.1:1/metrics", () => now);
+  try {
+    const admission = rooms.create({ name: "Test", displayName: "Publisher" });
+    const room = admission.snapshot.room.id;
+    const participant = admission.snapshot.participant.id;
+    const device = "pc1_" + "a".repeat(64);
+    usage.remember(room, participant, "Publisher", device);
+    usage.record([], now, 1, [
+      {
+        room,
+        participant,
+        route: "udp",
+        ended_ms: now,
+        duration_ms: 5000,
+        packets: 100,
+        lost: 0,
+        bytes: 250000,
+        rtt_ms: 42,
+        jitter_us: 1000,
+      },
+    ]);
+    rooms.leave(room, admission.token);
+    now += 3600001;
+    usage.record([], now);
+    assert.equal(usage.uploadQuality.report(7, now).rows[0]?.deviceKey, device);
+  } finally {
+    await usage.close();
+    rooms.close();
+    const resolved = realpathSync(dir);
+    assert.equal(dirname(resolved), realpathSync(tmpdir()));
+    assert.ok(basename(resolved).startsWith("podetelar-usage-"));
+    rmSync(resolved, { recursive: true });
+  }
+});
+
 test("usage counts actual deltas, keeps equal names separate, splits minute boundaries, and survives backup/restart", async () => {
   const dir = mkdtempSync(join(tmpdir(), "podetelar-usage-"));
   const path = join(dir, "test.db");

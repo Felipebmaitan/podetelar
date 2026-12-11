@@ -270,6 +270,7 @@ fn run() -> Result<()> {
                         Arc::new(Mutex::new(audio::Metrics::default())),
                         None,
                         Some(Duration::from_secs(request.seconds)),
+                        None,
                     )
                 })
                 .await
@@ -280,17 +281,18 @@ fn run() -> Result<()> {
         Some("--qualify") => {
             let fixture = match std::env::args().nth(2).as_deref() {
                 None => sources::fixture(),
-                Some("monitor") => sources::enumerate()
+                Some("monitor" | "monitor-wgc") => sources::enumerate()
                     .into_iter()
                     .find(|source| matches!(source.target, sources::Target::Monitor(_)))
                     .context("No monitor is available.")?,
-                Some("monitor-wgc") => {
+                #[cfg(windows)]
+                Some("monitor-dxgi") => {
                     let mut monitor = sources::enumerate()
                         .into_iter()
                         .find(|source| matches!(source.target, sources::Target::Monitor(_)))
                         .context("No monitor is available.")?;
                     if let sources::Target::Monitor(handle) = monitor.target {
-                        monitor.target = sources::Target::MonitorWgc(handle);
+                        monitor.target = sources::Target::MonitorDxgi(handle);
                     }
                     monitor
                 }
@@ -424,6 +426,8 @@ struct FixtureRequest {
     sample_rates: bool,
     #[serde(default)]
     follow_stream_policy: bool,
+    #[serde(default)]
+    allow_temporary_mute: bool,
     #[serde(default)]
     source_audio: bool,
     #[serde(default)]
@@ -949,6 +953,10 @@ async fn watch_fixture(request: WatchRequest) -> Result<()> {
 }
 
 async fn publish_fixture(request: FixtureRequest) -> Result<()> {
+    ensure!(
+        !request.allow_temporary_mute || admission::loopback_url(&request.invitation_url),
+        "Temporary mute qualification requires an isolated local room."
+    );
     if request.camera_id.is_some() {
         ensure!(
             admission::loopback_url(&request.invitation_url)
@@ -984,23 +992,26 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
             && request.reconfigure_after_seconds.is_some() == request.next_quality.is_some(),
         "Choose one complete fixture transition."
     );
-    let camera = request
-        .camera_id
-        .as_ref()
-        .map(|id| {
-            sources::camera::enumerate()
+    let camera = if let Some(id) = &request.camera_id {
+        Some(
+            sources::camera::discover()
+                .await?
                 .into_iter()
                 .find(|device| device.info.id == *id)
                 .context("Fixture camera is unavailable.")?
-                .source(request.quality)
-        })
-        .transpose()?;
+                .source(request.quality)?,
+        )
+    } else {
+        None
+    };
     let admission =
         admission::Admission::join(&request.invitation_url, &request.display_name).await?;
     let access = admission.media_access().await?;
-    if request.camera_id.is_some() && !admission::loopback_url(&access.server_url) {
+    if (request.camera_id.is_some() || request.allow_temporary_mute)
+        && !admission::loopback_url(&access.server_url)
+    {
         admission.leave().await;
-        bail!("Camera qualification requires local media signaling.");
+        bail!("This qualification requires local media signaling.");
     }
     let options = connection::options(request.route);
     let (room, mut events) = tokio::time::timeout(
@@ -1015,6 +1026,7 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
             admission::media_diagnostic(error)
         )
     })?;
+    let room = Arc::new(room);
     let cancellation = Arc::new(publisher::CaptureCancellation::default());
     // The publisher fixture is a room member even when it does not watch.
     let mut capabilities = playback::Playback::new();
@@ -1038,7 +1050,7 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
         .into_iter()
         .find(|encoder| encoder.codec == request.codec)
         .context("No hardware encoder supports the requested codec.")?;
-    let source = match (request.source_id, camera) {
+    let source = match (request.source_id.as_deref(), camera) {
         (_, Some(source)) => source,
         (Some(id), None) => sources::enumerate()
             .into_iter()
@@ -1054,8 +1066,8 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
         }
     };
     let result = async {
-        let audio = if request.source_audio { audio::for_source(&source)? } else {request.audio};
-        let config=publisher::StreamConfig { source,encoder:encoder.clone(),quality:request.quality,policy:admission.stream_policy().await?,audio,exclusions:request.exclusions };
+        let audio = if request.source_audio { audio::for_source(&source)? } else {request.audio.clone()};
+        let config=publisher::StreamConfig { source,encoder:encoder.clone(),quality:request.quality,policy:admission.stream_policy().await?,audio,exclusions:request.exclusions.clone() };
         ensure!(request.upload_limit_bps.is_none_or(|v|(64_000..=100_000_000).contains(&v)),"Invalid fixture upload ceiling.");
         let mut active = if request.upload_limit_bps.is_some() {
             publisher::Stream::start_with_upload_cap(&room, config.clone(), stop, request.upload_limit_bps).await?
@@ -1067,6 +1079,7 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
         active.start_previews(admission.clone());
 
 
+        let mut send_samples = Vec::new();
         if let (Some(after),Some(bitrate))=(request.bitrate_after_seconds,request.next_bitrate) {
             ensure!(after>=1 && after<request.seconds,"Invalid bitrate fixture timing.");
             tokio::time::sleep(Duration::from_secs(after)).await;
@@ -1090,7 +1103,7 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(after)).await;
             room.simulate_scenario(livekit::rtc_engine::SimulateScenario::FullReconnect).await.map_err(|_| anyhow::anyhow!("Could not request a local fixture reconnect."))?;
             tokio::time::sleep(Duration::from_secs(request.seconds - after)).await;
-        } else { active = serve_fixture(&room, &admission, active, request.seconds, cancellation.clone(), request.sample_rates, request.follow_stream_policy).await?; }
+        } else { (active, send_samples) = serve_fixture(&room, &admission, active, cancellation.clone(), &request).await?; }
         let preview_uploads = active.preview_uploads.clone(); let audio_metrics = active.audio_metrics.clone(); let delivery = active.delivery.clone();
         let preview_captures = active.preview_captures();
         let mode=active.mode;
@@ -1104,7 +1117,7 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
             active.stop(&room).await?
         };
         let audio = audio_metrics.lock().map(|value| value.clone()).unwrap_or_default();
-        println!("{}", serde_json::json!({"encoder": encoder.factory, "codec": encoder.codec, "initialSid":initial_sid,"finalSid":final_sid,"mode":mode,"delivery":delivered,"metrics": metrics, "audio": audio, "captureStopped": true,"serverEndedVideo":server_ended_video,"roomConnectedAfterStop":room.connection_state()==ConnectionState::Connected, "republished": republished.load(Ordering::Relaxed), "previewUploads": preview_uploads.load(Ordering::Relaxed), "previewCaptures": preview_captures}));
+        println!("{}", serde_json::json!({"encoder": encoder.factory, "codec": encoder.codec, "initialSid":initial_sid,"finalSid":final_sid,"mode":mode,"delivery":delivered,"metrics": metrics, "audio": audio, "captureStopped": true,"serverEndedVideo":server_ended_video,"roomConnectedAfterStop":room.connection_state()==ConnectionState::Connected, "republished": republished.load(Ordering::Relaxed), "previewUploads": preview_uploads.load(Ordering::Relaxed), "previewCaptures": preview_captures, "sendSamples": send_samples}));
         tokio::time::sleep(Duration::from_secs(request.linger_seconds)).await;
         Ok::<_, anyhow::Error>(())
     }.await;
@@ -1116,33 +1129,42 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
 }
 
 async fn serve_fixture(
-    room: &Room,
+    room: &Arc<Room>,
     admission: &admission::Admission,
     mut active: publisher::Stream,
-    seconds: u64,
     cancellation: Arc<publisher::CaptureCancellation>,
-    sample_rates: bool,
-    follow_stream_policy: bool,
-) -> Result<publisher::Stream> {
+    request: &FixtureRequest,
+) -> Result<(publisher::Stream, Vec<serde_json::Value>)> {
     let started = std::time::Instant::now();
+    let mut send_samples = Vec::new();
     let mut next_sample = 0;
     let mut next_policy = 2;
-    while started.elapsed().as_secs() < seconds {
-        active.constrain_watchers(room);
+    while started.elapsed().as_secs() < request.seconds {
         let second = started.elapsed().as_secs();
-        if sample_rates && second >= next_sample {
+        if request.sample_rates && second >= next_sample {
             let metrics = active.metrics.lock().map(|m| m.clone()).unwrap_or_default();
             println!(
                 "{}",
                 serde_json::json!({"rateSample":true,"second":second,"encoderBps":metrics.encoder_bitrate,"fps":metrics.fps,"watcherCap":playback::requested_cap(room, active.kind())})
             );
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis();
+            let (video_bytes, audio_bytes) = active.outbound_bytes().await?;
+            send_samples.push(serde_json::json!({
+                "timeMs": now_ms,
+                "encodedFrames": metrics.frames,
+                "videoBytes": video_bytes,
+                "audioBytes": audio_bytes,
+                "previewCaptures": active.preview_captures(),
+            }));
             next_sample = second + 1;
         }
         let stop = cancellation.register();
-        if active.cancelled() || active.video_muted() {
+        if active.cancelled() || (!request.allow_temporary_mute && active.video_muted()) {
             break;
         }
-        if follow_stream_policy && second >= next_policy {
+        if request.follow_stream_policy && second >= next_policy {
             next_policy = second + 2;
             let policy = admission.stream_policy().await?;
             if active.policy() != &policy {
@@ -1159,5 +1181,5 @@ async fn serve_fixture(
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    Ok(active)
+    Ok((active, send_samples))
 }

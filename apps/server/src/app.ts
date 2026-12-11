@@ -46,6 +46,7 @@ import { discordAuthRoutes } from "./auth.js";
 import { VoiceFollowing } from "./voice-following.js";
 import { z } from "zod";
 import { hasStreamCaps, StreamPolicies } from "./stream-policy.js";
+import { cloudflareIceServers } from "./cloudflare-turn.js";
 
 const COOKIE = "podetelar_session";
 const MEDIA_TOKEN_TTL_SECONDS = 120;
@@ -59,6 +60,7 @@ export async function buildApp(
     usagePolling?: boolean;
     discordVoice?: DiscordVoice;
     discordFetch?: typeof fetch;
+    cloudflareFetch?: typeof fetch;
   } = {},
 ) {
   const publisher = await loadPublisher(config.publisherDirectory);
@@ -256,7 +258,13 @@ export async function buildApp(
     accounts,
   );
   appLinkRoutes(app, config, rooms, directory, options.now);
-  streamDiagnosticsRoutes(app, rooms, directory, options.now);
+  streamDiagnosticsRoutes(
+    app,
+    rooms,
+    directory,
+    usage.viewerQuality,
+    options.now,
+  );
   app.get("/api/diagnostics", async (request, reply) => {
     if (!administrator(request, config))
       return reply.code(401).send({ error: "Server access key required." });
@@ -576,6 +584,51 @@ export async function buildApp(
           return reply
             .code(400)
             .send({ error: "Invalid hardware decoder capabilities." });
+        let cloudflareTurn;
+        if (
+          native &&
+          config.cloudflareTurn &&
+          request.headers["x-podetelar-cloudflare-turn"] === "1"
+        ) {
+          const participantId = session.participant.id;
+          const identity = identities.get(participantId);
+          if (identity && accounts.cloudflareTurnEnabled(identity.user_id)) {
+            const expires = Date.parse(session.expiresAt);
+            const remaining = expires - rooms.time();
+            const ttl = Math.max(1, Math.ceil(remaining / 1000));
+            const servers = await cloudflareIceServers(
+              config.cloudflareTurn,
+              ttl,
+              options.cloudflareFetch,
+            );
+            if (!rooms.active(session.room.id, participantId))
+              return reply
+                .code(401)
+                .send({ error: "Open your room invitation to join." });
+            const current = identities.get(participantId);
+            if (
+              current?.login_id === identity.login_id &&
+              accounts.cloudflareTurnEnabled(identity.user_id)
+            ) {
+              if (!servers)
+                request.log.warn(
+                  "Cloudflare TURN credentials unavailable, using automatic media routing",
+                );
+              cloudflareTurn = servers ?? undefined;
+              if (cloudflareTurn)
+                try {
+                  usage.uploadQuality.noteCloudflareOffer(
+                    participantId,
+                    rooms.time(),
+                  );
+                } catch {
+                  request.log.warn(
+                    "Could not record Cloudflare routing preference for upload quality",
+                  );
+                }
+            }
+          }
+        }
         const access = new AccessToken(
           config.livekitApiKey,
           config.livekitApiSecret,
@@ -609,6 +662,7 @@ export async function buildApp(
           serverUrl: config.livekitUrl,
           token: await access.toJwt(),
           expiresInSeconds: MEDIA_TOKEN_TTL_SECONDS,
+          ...(cloudflareTurn ? { cloudflareTurn } : {}),
         };
       },
     );

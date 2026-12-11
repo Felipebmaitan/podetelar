@@ -7,10 +7,12 @@
 <key>CFBundleIconFile</key><string>PodeTelar.icns</string>
 <key>CFBundleExecutable</key><string>PodeTelar</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.2</string>
-<key>CFBundleVersion</key><string>0.2.2</string>
+<key>CFBundleShortVersionString</key><string>0.2.4</string>
+<key>CFBundleVersion</key><string>0.2.4</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>PodeTelar connects to your room media server.</string>
+<key>NSCameraUsageDescription</key><string>PodeTelar previews your camera and shares it with your room when you choose to.</string>
+<key>NSCameraUseContinuityCameraDeviceType</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>PodeTelar shares the display or window you choose with your room.</string>
 <key>NSAudioCaptureUsageDescription</key><string>PodeTelar shares audio from the applications you choose, excluding Discord and its own playback.</string>

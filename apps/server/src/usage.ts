@@ -4,6 +4,8 @@ import {
   type UsageReport,
   type UsagePoint,
 } from "@podetelar/contracts";
+import { parseUploadWindows, UploadQuality } from "./upload-quality.js";
+import { ViewerQuality } from "./viewer-quality.js";
 
 const MINUTE = 60_000;
 const RETENTION = 400 * 86400000;
@@ -61,6 +63,7 @@ export function parseUsageMetrics(body: string): {
 
 export class Usage {
   private db: DatabaseSync;
+  readonly uploadQuality: UploadQuality;
   private baseline = new Map<string, Baseline>();
   private work: Promise<void> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -93,7 +96,10 @@ export class Usage {
     this.db.exec(
       "INSERT OR IGNORE INTO usage_users(id,room,name) SELECT participant_id, room_id, display_name FROM sessions;",
     );
+    this.uploadQuality = new UploadQuality(this.db);
+    this.viewerQuality = new ViewerQuality(this.db);
   }
+  readonly viewerQuality: ViewerQuality;
   remember(room: string, participant: string, name: string, deviceId?: string) {
     if (deviceId !== undefined) deviceIdSchema.parse(deviceId);
     this.db
@@ -110,7 +116,11 @@ export class Usage {
   }
   sample() {
     if (this.work) return this.work;
-    this.work = this.collect()
+    this.work = Promise.resolve()
+      .then(() => {
+        this.viewerQuality.prune(this.now());
+        return this.collect();
+      })
       .catch(() => {
         this.available = false;
       })
@@ -139,11 +149,23 @@ export class Usage {
     } finally {
       await reader.cancel();
     }
-    const parsed = parseUsageMetrics(Buffer.concat(chunks).toString("utf8"));
-    this.record(parsed.counters, this.now(), parsed.generation);
+    const body = Buffer.concat(chunks).toString("utf8");
+    const parsed = parseUsageMetrics(body);
+    const at = this.now();
+    this.record(
+      parsed.counters,
+      at,
+      parsed.generation,
+      parseUploadWindows(body),
+    );
   }
   /** Cumulative counters become deltas once. Gaps/resets establish a fresh baseline. */
-  record(counters: Counter[], at: number, generation = 1) {
+  record(
+    counters: Counter[],
+    at: number,
+    generation = 1,
+    uploadWindows: ReturnType<typeof parseUploadWindows> = [],
+  ) {
     const previous = this.lastSample;
     const previousPrunedAt = this.prunedAt;
     const continuous =
@@ -196,6 +218,7 @@ export class Usage {
             )
             .run(minute, Math.round((at - previous!) * ratio));
         });
+      this.uploadQuality.record(uploadWindows, at);
       if (at - this.prunedAt > 3600000) {
         this.db
           .prepare("DELETE FROM usage_minutes WHERE minute < ?")
@@ -203,9 +226,15 @@ export class Usage {
         this.db
           .prepare("DELETE FROM usage_coverage WHERE minute < ?")
           .run(at - RETENTION);
+        this.uploadQuality.prune(at);
         this.db
           .prepare(
-            "DELETE FROM usage_users WHERE id NOT IN (SELECT DISTINCT user FROM usage_minutes) AND id NOT IN (SELECT participant_id FROM sessions WHERE expires_at > ?)",
+            `DELETE FROM usage_users
+              WHERE id NOT IN (SELECT DISTINCT user FROM usage_minutes)
+              AND id NOT IN (SELECT participant_id FROM sessions WHERE expires_at > ?)
+              AND NOT EXISTS (SELECT 1 FROM upload_quality_windows WHERE participant=usage_users.id)
+              AND NOT EXISTS (SELECT 1 FROM viewer_quality_windows WHERE viewer=usage_users.id)
+              AND NOT EXISTS (SELECT 1 FROM viewer_quality_windows WHERE publisher=usage_users.id)`,
           )
           .run(at);
         this.prunedAt = at;

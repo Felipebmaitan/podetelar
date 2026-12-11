@@ -2,7 +2,10 @@
 use anyhow::{Result, ensure};
 use livekit::{prelude::RemoteAudioTrack, rtc_engine::lk_runtime::LkRuntime};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use webrtc_sys::audio_device_controller::{
@@ -15,12 +18,15 @@ use webrtc_sys::audio_device_controller::{
 mod windows_output;
 
 struct Device {
+    instance_id: u64,
     controller: SharedPtr<AudioDeviceController>,
     users: usize,
     acquired: bool,
     rendering: bool,
     route: Option<String>,
     next_check: Instant,
+    refresh_generation: u64,
+    query_in_flight: Option<u64>,
     last_mix: u64,
     progress: Instant,
     recoveries: u64,
@@ -35,6 +41,13 @@ struct Device {
     _runtime: Arc<LkRuntime>,
 }
 static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
+static NEXT_DEVICE_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+enum RefreshPlan {
+    Cached(bool),
+    Apply(u64, u64, Result<Option<String>>),
+    QueryDefault(u64, u64),
+}
 
 impl Device {
     fn synthetic(&mut self) {
@@ -71,29 +84,58 @@ impl Device {
         self.progress = Instant::now();
     }
 
-    fn refresh(&mut self) -> bool {
-        let now = Instant::now();
+    fn plan_refresh(&mut self, now: Instant) -> RefreshPlan {
         if now < self.next_check {
-            return self.rendering;
+            return RefreshPlan::Cached(self.rendering);
+        }
+        if self.held_until.is_some_and(|until| now < until) {
+            self.next_check = now + Duration::from_millis(500);
+            self.refresh_generation = self.refresh_generation.wrapping_add(1);
+            return RefreshPlan::Apply(self.instance_id, self.refresh_generation, Ok(None));
+        }
+        if let Some((route, until)) = &self.test_route {
+            if now < *until {
+                self.next_check = now + Duration::from_millis(500);
+                self.refresh_generation = self.refresh_generation.wrapping_add(1);
+                return RefreshPlan::Apply(
+                    self.instance_id,
+                    self.refresh_generation,
+                    Ok(Some(route.clone())),
+                );
+            }
+            self.test_route = None;
+        }
+        if self.query_in_flight.is_some() {
+            return RefreshPlan::Cached(self.rendering);
         }
         self.next_check = now + Duration::from_millis(500);
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let generation = self.refresh_generation;
+        self.query_in_flight = Some(generation);
+        RefreshPlan::QueryDefault(self.instance_id, generation)
+    }
+
+    fn apply_refresh(
+        &mut self,
+        now: Instant,
+        instance_id: u64,
+        generation: u64,
+        route: Result<Option<String>>,
+    ) -> bool {
+        if self.instance_id != instance_id {
+            return self.rendering;
+        }
+        if self.query_in_flight == Some(generation) {
+            self.query_in_flight = None;
+        }
+        if self.refresh_generation != generation {
+            return self.rendering;
+        }
         let mix = output_only_audit().mix_calls;
         if mix != self.last_mix {
             self.last_mix = mix;
             self.progress = now;
         }
-        let route = if self.held_until.is_some_and(|until| now < until) {
-            Ok(None)
-        } else if let Some((route, until)) = &self.test_route {
-            if now < *until {
-                Ok(Some(route.clone()))
-            } else {
-                self.test_route = None;
-                default_route()
-            }
-        } else {
-            default_route()
-        };
         let route = match route {
             Ok(route) => route,
             Err(_) => self.active_route(),
@@ -242,8 +284,10 @@ fn default_route() -> Result<Option<String>> {
 }
 #[cfg(target_os = "macos")]
 fn default_route() -> Result<Option<String>> {
-    let uid: String = crate::macos::query("output", serde_json::json!({"action":"output"}))?;
-    Ok((!uid.is_empty()).then(|| format!("default:{uid}")))
+    Ok(
+        crate::macos::default_output_uid_within(Duration::from_secs(2))?
+            .map(|uid| format!("default:{uid}")),
+    )
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 fn default_route() -> Result<Option<String>> {
@@ -269,47 +313,110 @@ pub fn audit() -> serde_json::Value {
     })
 }
 
-struct Lease;
-impl Lease {
-    fn acquire(track: &RemoteAudioTrack) -> Result<Self> {
+struct QueryGuard {
+    instance_id: u64,
+    generation: u64,
+    armed: bool,
+}
+impl Drop for QueryGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut slot) = DEVICE.lock()
+            && let Some(device) = slot.as_mut()
+            && device.instance_id == self.instance_id
+            && device.query_in_flight == Some(self.generation)
+        {
+            device.query_in_flight = None;
+        }
+    }
+}
+
+fn refresh_device() -> Result<bool> {
+    let plan = {
         let mut slot = DEVICE
             .lock()
             .map_err(|_| anyhow::anyhow!("Audio device lock failed."))?;
-        if let Some(device) = slot.as_mut() {
-            device.users += 1;
-            return Ok(Self);
-        }
-        let runtime = LkRuntime::instance();
-        let controller = track.rtc_track().native_audio_handle().output_device();
-        ensure!(
-            !controller.is_null(),
-            "Audio output controller unavailable."
-        );
-        controller.set_adm_recording_enabled(false);
-        let now = Instant::now();
-        let mut device = Device {
-            controller,
-            users: 1,
-            acquired: false,
-            rendering: false,
-            route: None,
-            next_check: now,
-            last_mix: 0,
-            progress: now,
-            recoveries: 0,
-            failures: 0,
-            route_changes: 0,
-            held_until: None,
-            test_route: None,
-            #[cfg(windows)]
-            converted: None,
-            #[cfg(windows)]
-            test_platform_failure: false,
-            _runtime: runtime,
+        let Some(device) = slot.as_mut() else {
+            return Ok(false);
         };
-        device.refresh();
-        *slot = Some(device);
-        Ok(Self)
+        device.plan_refresh(Instant::now())
+    };
+    let (instance_id, generation, route, mut guard) = match plan {
+        RefreshPlan::Cached(rendering) => return Ok(rendering),
+        RefreshPlan::Apply(instance_id, generation, route) => {
+            (instance_id, generation, route, None)
+        }
+        RefreshPlan::QueryDefault(instance_id, generation) => {
+            let guard = QueryGuard {
+                instance_id,
+                generation,
+                armed: true,
+            };
+            (instance_id, generation, default_route(), Some(guard))
+        }
+    };
+    let mut slot = DEVICE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Audio device lock failed."))?;
+    let rendering = slot
+        .as_mut()
+        .is_some_and(|device| device.apply_refresh(Instant::now(), instance_id, generation, route));
+    if let Some(guard) = guard.as_mut() {
+        guard.armed = false;
+    }
+    Ok(rendering)
+}
+
+struct Lease;
+impl Lease {
+    fn acquire(track: &RemoteAudioTrack) -> Result<Self> {
+        let started = {
+            let mut slot = DEVICE
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Audio device lock failed."))?;
+            if let Some(device) = slot.as_mut() {
+                device.users += 1;
+                false
+            } else {
+                let runtime = LkRuntime::instance();
+                let controller = track.rtc_track().native_audio_handle().output_device();
+                ensure!(
+                    !controller.is_null(),
+                    "Audio output controller unavailable."
+                );
+                controller.set_adm_recording_enabled(false);
+                let now = Instant::now();
+                *slot = Some(Device {
+                    instance_id: NEXT_DEVICE_INSTANCE.fetch_add(1, Ordering::Relaxed),
+                    controller,
+                    users: 1,
+                    acquired: false,
+                    rendering: false,
+                    route: None,
+                    next_check: now,
+                    refresh_generation: 0,
+                    query_in_flight: None,
+                    last_mix: 0,
+                    progress: now,
+                    recoveries: 0,
+                    failures: 0,
+                    route_changes: 0,
+                    held_until: None,
+                    test_route: None,
+                    #[cfg(windows)]
+                    converted: None,
+                    #[cfg(windows)]
+                    test_platform_failure: false,
+                    _runtime: runtime,
+                });
+                true
+            }
+        };
+        let lease = Self;
+        if started {
+            let _ = refresh_device();
+        }
+        Ok(lease)
     }
 }
 impl Drop for Lease {
@@ -373,10 +480,7 @@ impl PlayingTrack {
         if !self.set_volume(percent) {
             return Ok(OutputState::Ended);
         }
-        let mut slot = DEVICE
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Audio device lock failed."))?;
-        Ok(if slot.as_mut().is_some_and(Device::refresh) {
+        Ok(if refresh_device()? {
             OutputState::Playing
         } else {
             OutputState::Waiting
@@ -392,49 +496,63 @@ impl Drop for PlayingTrack {
 // Explicit CLI qualification hooks. These affect this process's renderer only;
 // they never change the user's Windows default or any other application's audio.
 pub fn qualification_pause(seconds: u64) -> bool {
-    let Ok(mut slot) = DEVICE.lock() else {
-        return false;
-    };
-    let Some(device) = slot.as_mut() else {
-        return false;
-    };
-    device.held_until = Some(Instant::now() + Duration::from_secs(seconds.clamp(1, 10)));
-    device.next_check = Instant::now();
-    device.refresh();
+    {
+        let Ok(mut slot) = DEVICE.lock() else {
+            return false;
+        };
+        let Some(device) = slot.as_mut() else {
+            return false;
+        };
+        device.held_until = Some(Instant::now() + Duration::from_secs(seconds.clamp(1, 10)));
+        device.next_check = Instant::now();
+    }
+    let _ = refresh_device();
     true
 }
 
 pub fn qualification_fail_platform_start() -> bool {
     #[cfg(windows)]
-    if let Ok(mut slot) = DEVICE.lock()
-        && let Some(device) = slot.as_mut()
     {
-        device.test_platform_failure = true;
-        if device.converted.is_none() {
-            device.synthetic();
-            device.next_check = Instant::now();
-            device.refresh();
+        let should_refresh = if let Ok(mut slot) = DEVICE.lock()
+            && let Some(device) = slot.as_mut()
+        {
+            device.test_platform_failure = true;
+            if device.converted.is_none() {
+                device.synthetic();
+                device.next_check = Instant::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            return false;
+        };
+        if should_refresh {
+            let _ = refresh_device();
         }
-        return true;
+        true
     }
+    #[cfg(not(windows))]
     false
 }
 pub fn qualification_switch(seconds: u64) -> bool {
-    let Ok(mut slot) = DEVICE.lock() else {
-        return false;
-    };
-    let Some(device) = slot.as_mut() else {
-        return false;
-    };
-    let route = (0..device.controller.playout_devices().max(0) as u16)
-        .map(|i| device.controller.playout_device_guid(i))
-        .find(|id| !id.is_empty() && Some(id) != device.route.as_ref());
-    let Some(route) = route else { return false };
-    device.test_route = Some((
-        route,
-        Instant::now() + Duration::from_secs(seconds.clamp(1, 10)),
-    ));
-    device.next_check = Instant::now();
-    device.refresh();
+    {
+        let Ok(mut slot) = DEVICE.lock() else {
+            return false;
+        };
+        let Some(device) = slot.as_mut() else {
+            return false;
+        };
+        let route = (0..device.controller.playout_devices().max(0) as u16)
+            .map(|i| device.controller.playout_device_guid(i))
+            .find(|id| !id.is_empty() && Some(id) != device.route.as_ref());
+        let Some(route) = route else { return false };
+        device.test_route = Some((
+            route,
+            Instant::now() + Duration::from_secs(seconds.clamp(1, 10)),
+        ));
+        device.next_check = Instant::now();
+    }
+    let _ = refresh_device();
     true
 }

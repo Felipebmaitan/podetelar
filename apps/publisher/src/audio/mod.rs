@@ -240,10 +240,19 @@ pub fn run(
     snapshot: Arc<Mutex<Metrics>>,
     source: Option<NativeAudioSource>,
     duration: Option<Duration>,
+    screen_demand: Option<Arc<AtomicBool>>,
 ) -> Result<Metrics> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (choice, exclusions, stop, snapshot, source, duration);
+        let _ = (
+            choice,
+            exclusions,
+            stop,
+            snapshot,
+            source,
+            duration,
+            screen_demand,
+        );
         bail!("Application audio is currently available on Windows only.");
     }
     #[cfg(any(windows, target_os = "macos"))]
@@ -278,6 +287,10 @@ pub fn run(
             applications: roots.len(),
             ..Default::default()
         };
+        // WebRTC's direct audio source accepts 10 ms stereo blocks. A buffered
+        // source would generate RTP silence even without captured audio.
+        const STEREO_BLOCK: usize = 960;
+        let mut pending_pcm = Vec::new();
         let mut meter = Meter::default();
         let mut window = Instant::now();
         let mut window_tones = [0.0_f64; 3];
@@ -320,6 +333,13 @@ pub fn run(
             last_frame = Instant::now();
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            if screen_demand
+                .as_ref()
+                .is_some_and(|demand| !demand.load(Ordering::Acquire))
+            {
+                pending_pcm.clear();
+                continue;
             }
             let buffer = sample.buffer().context("Missing audio samples.")?;
             if let Some(age) = pipeline
@@ -367,19 +387,36 @@ pub fn run(
                 }
             }
             if let Some(source) = &source {
-                let frame = AudioFrame {
-                    samples_per_channel: (samples.len() / 2) as u32,
-                    data: samples.into(),
-                    sample_rate: 48000,
-                    num_channels: 2,
-                };
                 let transport_started = Instant::now();
+                pending_pcm.extend_from_slice(&samples);
+                let mut blocks = pending_pcm.chunks_exact(STEREO_BLOCK);
                 tokio::runtime::Handle::current().block_on(async {
-                    tokio::time::timeout(Duration::from_millis(250), source.capture_frame(&frame))
-                        .await
-                        .context("Audio transport stalled.")?
-                        .map_err(|_| anyhow::anyhow!("Audio transport could not accept samples."))
+                    for block in &mut blocks {
+                        if stop.load(Ordering::Acquire)
+                            || screen_demand
+                                .as_ref()
+                                .is_some_and(|demand| !demand.load(Ordering::Acquire))
+                        {
+                            break;
+                        }
+                        source
+                            .capture_frame(&AudioFrame {
+                                samples_per_channel: 480,
+                                data: block.into(),
+                                sample_rate: 48000,
+                                num_channels: 2,
+                            })
+                            .await
+                            .map_err(|_| {
+                                anyhow::anyhow!("Audio transport could not accept samples.")
+                            })?;
+                    }
+                    Ok::<_, anyhow::Error>(())
                 })?;
+                let remaining = blocks.remainder().len();
+                let consumed = pending_pcm.len() - remaining;
+                pending_pcm.copy_within(consumed.., 0);
+                pending_pcm.truncate(remaining);
                 counters.transport_wait_ms = transport_started.elapsed().as_secs_f64() * 1000.0;
             }
             if let Ok(mut state) = snapshot.lock() {
@@ -429,9 +466,9 @@ impl Meter {
 /// Source selection owns audio policy; callers cannot accidentally capture another app.
 pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
     match source.target {
-        crate::sources::Target::Monitor(_) | crate::sources::Target::MonitorWgc(_) => {
-            Ok(Choice::Desktop)
-        }
+        crate::sources::Target::Monitor(_) => Ok(Choice::Desktop),
+        #[cfg(not(target_os = "macos"))]
+        crate::sources::Target::MonitorDxgi(_) => Ok(Choice::Desktop),
         crate::sources::Target::Window { pid, .. } => {
             #[cfg(windows)]
             {
@@ -465,7 +502,7 @@ pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
             }
         }
         crate::sources::Target::Pattern => Ok(Choice::Off),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::sources::Target::Camera(_) => Ok(Choice::Off),
     }
 }

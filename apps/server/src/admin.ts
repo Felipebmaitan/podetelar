@@ -8,6 +8,10 @@ import {
 } from "@podetelar/contracts";
 import { Rooms, secretsEqual } from "./rooms.js";
 import type { Usage } from "./usage.js";
+import {
+  UPLOAD_QUALITY_DEFAULT_DAYS,
+  UPLOAD_QUALITY_RETENTION_DAYS,
+} from "./upload-quality.js";
 import type { Access } from "./access.js";
 import type { RoomLifecycle } from "./room-lifecycle.js";
 import type { GuestProfiles } from "./profiles.js";
@@ -130,7 +134,10 @@ export async function adminRoutes(
             return reply
               .code(400)
               .send({ error: "Invalid account directory offset." });
-          return accounts.directory(Number(offset));
+          return {
+            ...accounts.directory(Number(offset)),
+            cloudflareTurnAvailable: Boolean(config.cloudflareTurn),
+          };
         },
       );
       scope.get<{ Params: { userId: string } }>(
@@ -155,6 +162,8 @@ export async function adminRoutes(
                 "show-avatar",
                 "revoke-session",
                 "refresh-profile",
+                "enable-cloudflare-turn",
+                "disable-cloudflare-turn",
               ]),
               sessionId: z.uuid().optional(),
             })
@@ -168,6 +177,13 @@ export async function adminRoutes(
             await identities?.refresh(request.params.userId);
             return reply.code(204).send();
           }
+          if (
+            input.data.action === "enable-cloudflare-turn" &&
+            !config.cloudflareTurn
+          )
+            return reply.code(409).send({
+              error: "Cloudflare TURN is not configured on this server.",
+            });
           const changed =
             input.data.action === "revoke-session"
               ? Boolean(
@@ -512,4 +528,26 @@ export async function adminRoutes(
         .send(usage.reportJson(from, to, page));
     },
   );
+  app.get<{ Querystring: { days?: string } }>(
+    "/api/admin/upload-quality",
+    async (request, reply) => {
+      if (!authenticated(request))
+        return reply.code(401).send({ error: "Sign in as administrator." });
+      const days = Number(request.query.days ?? UPLOAD_QUALITY_DEFAULT_DAYS);
+      if (
+        !Number.isInteger(days) ||
+        days < 1 ||
+        days > UPLOAD_QUALITY_RETENTION_DAYS
+      )
+        return reply
+          .code(400)
+          .send({ error: "Choose a period from 1 to 14 days." });
+      return usage.uploadQuality.report(days, now());
+    },
+  );
+  app.get("/api/admin/viewer-quality", async (request, reply) => {
+    if (!authenticated(request))
+      return reply.code(401).send({ error: "Sign in as administrator." });
+    return usage.viewerQuality.report(now());
+  });
 }

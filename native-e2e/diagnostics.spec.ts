@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "@playwright/test";
+import type { ViewerQualityReport } from "@podetelar/contracts";
 import { createTestRoom } from "../scripts/test-room.js";
 import { nativeRequest } from "./fixtures.js";
 
@@ -26,6 +27,92 @@ type Report = {
     }[];
   }[];
 };
+test("retains native playback quality with the diagnostics panel closed", async ({
+  request,
+  baseURL,
+}) => {
+  const created = await createTestRoom(request, baseURL!, "Viewer quality");
+  expect(created.status()).toBe(201);
+  const { invitationUrl } = await created.json();
+  const sender = nativeRequest("--publish-fixture", {
+    invitationUrl,
+    displayName: "Playback quality publisher",
+    codec: "h264",
+    seconds: 55,
+  });
+  let viewer: ReturnType<typeof nativeRequest> | undefined;
+  try {
+    await sender.reported;
+    viewer = nativeRequest("--watch-fixture", {
+      invitationUrl,
+      seconds: 42,
+      continuousWatch: true,
+      watchOncePerPublisher: true,
+      consumePictures: true,
+    });
+    await delay(19_000);
+    await promisify(execFile)(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        resolve("scripts/pause-diagnostic-fixture.ps1"),
+        "-TestProcessId",
+        String(sender.child.pid!),
+        "-ExpectedExecutable",
+        process.env.PODETELAR_NATIVE_EXE!,
+        "-PauseMilliseconds",
+        "3000",
+      ],
+      { windowsHide: true, timeout: 12000 },
+    );
+    const [watched] = await Promise.all([
+      viewer.result as Promise<Report>,
+      sender.result,
+    ]);
+    expect(
+      watched.samples.some((sample) =>
+        sample.streams.some((stream) => stream.frames > 30),
+      ),
+    ).toBe(true);
+    expect(
+      watched.samples.every((sample) =>
+        sample.streams.every((stream) => stream.diagnosticAttempts === 0),
+      ),
+    ).toBe(true);
+    const login = await request.post("/api/admin/login", {
+      headers: { origin: new URL(baseURL!).origin },
+      data: { password: process.env.ADMIN_TOKEN },
+    });
+    expect(login.ok()).toBe(true);
+    const response = await request.get("/api/admin/viewer-quality");
+    expect(response.ok()).toBe(true);
+    const data = (await response.json()) as ViewerQualityReport;
+    expect(
+      data.rows.some(
+        (row) =>
+          row.publisherName === "Playback quality publisher" &&
+          row.kind === "screen" &&
+          row.receivedBytes > 0 &&
+          row.decodedFrames > 30 &&
+          row.freezes > 0 &&
+          row.freezeMs > 0 &&
+          row.jitterMs !== null &&
+          row.bufferMs !== null &&
+          row.viewerRoute === "udp" &&
+          row.observedMs >= 10_000,
+      ),
+    ).toBe(true);
+  } finally {
+    viewer?.child.kill();
+    sender.child.kill();
+  }
+});
+
 test("on-demand AV1 120 FPS publisher -> authenticated server -> two native viewers", async ({
   request,
   baseURL,

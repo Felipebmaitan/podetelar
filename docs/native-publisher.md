@@ -49,7 +49,7 @@ before switching. Starting screen or camera sharing and watching a screen remain
 The room dock groups screen and camera sharing separately. Open the arrow on
 **Share screen** to choose a capture source or adjust stream quality. While
 sharing, use the same arrow to apply changes. The camera menu has separate
-quality settings. Click **Share camera** to start with the default Windows capture
+quality settings. Click **Share camera** to start with the default capture
 device. The arrow opens **Camera settings**, where you can choose another camera
 or switch back to **Default camera**. PodeTelar remembers an explicit selection.
 If it is disconnected, reconnect it or choose another device. Windows camera
@@ -63,7 +63,7 @@ Camera streams publish only video and prefer compatible hardware H.264. A partic
 camera together. Each stop control ends its own stream. Stop the camera before
 changing its settings.
 Watching cameras requires a native app version with camera playback support.
-Camera capture is currently Windows-only. The stage toolbar offers Grid, Spotlight and Focus.
+Camera capture is available on Windows and [Apple Silicon macOS](macos.md). The stage toolbar offers Grid, Spotlight and Focus.
 Spotlight keeps one stream large and the others in a scrollable strip. Highlighting a stream changes the layout.
 Camera tiles subscribe automatically when the watching allowance permits. Your
 own camera preview is live and mirrored while visible. The orientation of the
@@ -85,8 +85,8 @@ See [quality behavior](quality.md) and [bitrate guidance](bitrate-guidance.md).
 
 Audio follows the source: a selected window's process tree or the approved desktop
 application mix. Discord and native playback are excluded, and the microphone is
-never acquired. See [automatic source audio](audio.md). Monitor capture uses DXGI;
-windows use Windows Graphics Capture. No injection into games is implemented.
+never acquired. See [automatic source audio](audio.md). Monitor and window sharing
+use Windows Graphics Capture.
 
 Rooms rank available codecs AV1 → HEVC → H.264 within the sender's preference
 and every connected member's explicitly advertised hardware decoders. The server
@@ -110,10 +110,16 @@ AMD factories in the runtime does not establish AMD hardware qualification.
 ```powershell
 npm run native:qualify
 npm run native:qualify -- monitor
-npm run native:qualify -- monitor-wgc
+npm run native:qualify -- monitor-dxgi
 ```
 
-The first command encodes a GPU-generated pattern; the other commands capture the local monitor through each backend. They discard all buffers locally, upload nothing and write no video/images. Each detected encoder must produce 120 frames and release its pipeline. `npm run native:run -- --sources` explicitly lists window titles/source IDs; do not paste that output into public logs. Pass a chosen source ID to `native:qualify` to check a window.
+The first command encodes a GPU-generated pattern. `monitor` captures the local
+monitor using the same backend as sharing. `monitor-dxgi` requests DXGI for
+comparison. These commands discard all buffers locally, upload nothing and write
+no video or images. Each detected encoder must produce three seconds of frames
+at the requested frame rate and release its pipeline.
+`npm run native:run -- --sources` explicitly lists window titles and source IDs.
+Pass a chosen source ID to `native:qualify` to check that source.
 
 `npm run native:run -- --cameras` lists camera names and local device IDs.
 Set `PODETELAR_TEST_CAMERA` to the exact name of a camera with a 720p-compatible

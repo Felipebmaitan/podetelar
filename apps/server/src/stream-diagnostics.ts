@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Rooms } from "./rooms.js";
 import { MediaUnavailable, type MediaDirectory } from "./media.js";
+import { viewerQualitySample, type ViewerQuality } from "./viewer-quality.js";
 
 const metricNames = [
   "encoded_window_ms",
@@ -75,6 +76,7 @@ export function streamDiagnosticsRoutes(
   app: FastifyInstance,
   rooms: Rooms,
   directory: MediaDirectory,
+  viewerQuality: ViewerQuality,
   now = Date.now,
 ) {
   const entries = new Map<string, Entry>();
@@ -96,7 +98,7 @@ export function streamDiagnosticsRoutes(
   });
   type Params = { roomId: string; owner: string; sid: string };
   app.route<{ Params: Params }>({
-    method: ["GET", "POST", "PUT", "DELETE"],
+    method: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     url: "/api/rooms/:roomId/stream-diagnostics/:owner/:sid",
     bodyLimit: 4096,
     config: {
@@ -125,6 +127,16 @@ export function streamDiagnosticsRoutes(
       const own = viewer === owner;
       if ((request.method === "PUT" || request.method === "GET") && !own)
         return reply.code(403).send({ error: "Publisher required." });
+      let historySample: z.infer<typeof viewerQualitySample> | undefined;
+      if (request.method === "PATCH") {
+        if (own) return reply.code(403).send({ error: "Viewer required." });
+        const parsed = viewerQualitySample.safeParse(request.body);
+        if (!parsed.success)
+          return reply
+            .code(400)
+            .send({ error: "Invalid viewer quality sample." });
+        historySample = parsed.data;
+      }
       const key = `${room}/${owner}/${sid}`;
       if (request.method === "DELETE") {
         const entry = entries.get(key);
@@ -190,6 +202,19 @@ export function streamDiagnosticsRoutes(
         if (!stillPublished?.tracks.some((t) => t.sid === sid && !t.muted)) {
           entries.delete(key);
           return reply.code(409).send({ error: "Publication ended." });
+        }
+        if (historySample) {
+          if (!session() || !rooms.active(room, owner))
+            return reply.code(403).send({ error: "Session ended." });
+          viewerQuality.record(
+            viewer,
+            owner,
+            sid,
+            publication.kind,
+            historySample,
+            now(),
+          );
+          return reply.code(204).send();
         }
         if (!session() || !rooms.active(room, owner))
           return reply.code(403).send({ error: "Session ended." });

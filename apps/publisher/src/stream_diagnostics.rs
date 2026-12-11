@@ -1,4 +1,4 @@
-//! On-demand aggregates. No persistence, media contents or raw SDK stats.
+//! Live diagnostics and bounded viewer quality aggregates.
 use crate::theme::palette;
 use crate::{
     admission::Admission,
@@ -8,6 +8,7 @@ use crate::{
     quality::{Mode, RateControl},
 };
 use livekit::prelude::LocalVideoTrack;
+use livekit::webrtc::stats::{IceCandidateType, InboundRtpStats, RtcStats};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
@@ -115,6 +116,159 @@ pub async fn sender(
         .await;
 }
 
+const HISTORY_INTERVAL: Duration = Duration::from_secs(15);
+
+struct ViewerObservation {
+    at: Instant,
+    inbound: InboundRtpStats,
+    pair: Option<String>,
+    route: &'static str,
+    rtt_ms: Option<f64>,
+}
+
+impl ViewerObservation {
+    fn read(at: Instant, stats: &[RtcStats]) -> Option<Self> {
+        let inbound = stats
+            .iter()
+            .filter_map(|stat| match stat {
+                RtcStats::InboundRtp(inbound) if inbound.stream.kind == "video" => Some(inbound),
+                _ => None,
+            })
+            .max_by_key(|stat| stat.inbound.bytes_received)?
+            .clone();
+        let pair_id = stats.iter().find_map(|stat| match stat {
+            RtcStats::Transport(transport)
+                if transport.rtc.id == inbound.stream.transport_id
+                    && !transport.transport.selected_candidate_pair_id.is_empty() =>
+            {
+                Some(transport.transport.selected_candidate_pair_id.as_str())
+            }
+            _ => None,
+        });
+        let pair = stats.iter().find_map(|stat| match stat {
+            RtcStats::CandidatePair(pair) if Some(pair.rtc.id.as_str()) == pair_id => {
+                Some(&pair.candidate_pair)
+            }
+            _ => None,
+        });
+        let mut route = "unknown";
+        let mut rtt_ms = None;
+        if let Some(pair) = pair {
+            let local = stats.iter().find_map(|stat| match stat {
+                RtcStats::LocalCandidate(candidate)
+                    if candidate.rtc.id == pair.local_candidate_id =>
+                {
+                    Some(&candidate.local_candidate)
+                }
+                _ => None,
+            });
+            let remote = stats.iter().find_map(|stat| match stat {
+                RtcStats::RemoteCandidate(candidate)
+                    if candidate.rtc.id == pair.remote_candidate_id =>
+                {
+                    Some(&candidate.remote_candidate)
+                }
+                _ => None,
+            });
+            if let (Some(local), Some(remote)) = (local, remote) {
+                route = if [local, remote]
+                    .iter()
+                    .any(|c| c.candidate_type == Some(IceCandidateType::Relay))
+                {
+                    "turn"
+                } else if local.protocol == "tcp" || remote.protocol == "tcp" {
+                    "tcp"
+                } else if local.protocol == "udp" && remote.protocol == "udp" {
+                    "udp"
+                } else {
+                    "unknown"
+                };
+            }
+            if pair.responses_received > 0 && pair.current_round_trip_time > 0.0 {
+                rtt_ms = bounded_millis(pair.current_round_trip_time);
+            }
+        }
+        Some(Self {
+            at,
+            inbound,
+            pair: pair_id.map(str::to_owned),
+            route,
+            rtt_ms,
+        })
+    }
+
+    fn window(&self, previous: &Self) -> Option<Value> {
+        let now = &self.inbound;
+        let before = &previous.inbound;
+        let window_ms = self.at.duration_since(previous.at).as_millis();
+        if !(10_000..=30_000).contains(&window_ms)
+            || now.rtc.id != before.rtc.id
+            || before.inbound.bytes_received == 0
+        {
+            return None;
+        }
+        let received_bytes = now
+            .inbound
+            .bytes_received
+            .checked_sub(before.inbound.bytes_received)?;
+        let packets_received = now
+            .received
+            .packets_received
+            .checked_sub(before.received.packets_received)?;
+        let decoded = now
+            .inbound
+            .frames_decoded
+            .checked_sub(before.inbound.frames_decoded)?;
+        let dropped = now
+            .inbound
+            .frames_dropped
+            .checked_sub(before.inbound.frames_dropped)?;
+        let freezes = now
+            .inbound
+            .freeze_count
+            .checked_sub(before.inbound.freeze_count)?;
+        let freeze_ms =
+            (now.inbound.total_freeze_duration - before.inbound.total_freeze_duration) * 1000.0;
+        if !freeze_ms.is_finite() || freeze_ms < 0.0 {
+            return None;
+        }
+        let emitted = now
+            .inbound
+            .jitter_buffer_emitted_count
+            .checked_sub(before.inbound.jitter_buffer_emitted_count)?;
+        let buffer_ms = (emitted > 0)
+            .then(|| {
+                bounded_millis(
+                    (now.inbound.jitter_buffer_delay - before.inbound.jitter_buffer_delay)
+                        / emitted as f64,
+                )
+            })
+            .flatten();
+        let stable_pair =
+            self.pair.is_some() && self.pair == previous.pair && self.route == previous.route;
+        Some(json!({
+            "sample_id": format!("{:032x}", rand::random::<u128>()),
+            "window_ms": window_ms as u64,
+            "received_bytes": received_bytes,
+            "packets_received": packets_received,
+            "packets_lost": now.received.packets_lost.saturating_sub(before.received.packets_lost).max(0),
+            "decoded_frames": decoded,
+            "dropped_frames": dropped,
+            "freezes": freezes,
+            "freeze_ms": freeze_ms,
+            "jitter_ms": (packets_received > 0).then(|| bounded_millis(now.received.jitter)).flatten(),
+            "buffer_ms": buffer_ms,
+            "rtt_ms": stable_pair.then_some(self.rtt_ms).flatten(),
+            "viewer_route": if stable_pair { self.route } else { "unknown" },
+        }))
+    }
+}
+
+fn bounded_millis(seconds: f64) -> Option<f64> {
+    let millis = seconds * 1000.0;
+    (0.0..=60_000.0).contains(&millis).then_some(millis)
+}
+
 pub async fn viewer(
     admission: Admission,
     owner: String,
@@ -127,15 +281,39 @@ pub async fn viewer(
     let panel = &presentation.diagnostics;
     let mut demanded = false;
     let mut rtc_previous: Option<(Instant, livekit::webrtc::stats::InboundRtpStats)> = None;
+    let mut history_previous: Option<ViewerObservation> = None;
+    let mut next_history = Instant::now();
     loop {
         let open = panel.open.load(Ordering::Relaxed);
+        let history_due = Instant::now() >= next_history;
+        let stats = if open || history_due {
+            tokio::time::timeout(Duration::from_millis(500), track.get_stats())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        if history_due {
+            let now = Instant::now();
+            next_history = now + HISTORY_INTERVAL;
+            let current = stats
+                .as_deref()
+                .and_then(|stats| ViewerObservation::read(now, stats));
+            if let (Some(current), Some(previous)) = (&current, &history_previous)
+                && let Some(sample) = current.window(previous)
+            {
+                let _ = admission
+                    .stream_diagnostic(Method::PATCH, &owner, &sid, Some(&sample))
+                    .await;
+            }
+            history_previous = current;
+        }
         if open {
             if let Ok(mut state) = panel.rtc.lock() {
                 state.clear();
             }
-            if let Ok(Ok(stats)) =
-                tokio::time::timeout(Duration::from_millis(500), track.get_stats()).await
-            {
+            if let Some(stats) = stats {
                 for stat in stats {
                     if let livekit::webrtc::stats::RtcStats::InboundRtp(current) = stat {
                         let now = Instant::now();

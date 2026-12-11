@@ -6,13 +6,92 @@ native SDK starts an ICE restart so it can find a usable route sooner. Short
 interruptions can recover in place, and a failed restart still falls back to
 a full reconnect. The app restores existing Watch selections when media returns.
 The SDK bounds reconnect starts to ten attempts over 60 seconds, with a ten-second
-signaling timeout and the app's 15-second initial join deadline. Terminal failure
+signaling timeout and a 15-second deadline for the usual join attempt. Terminal failure
 requires an explicit retry.
 
 Diagnostics expose aggregate route, RTT and RTP counters. Candidate addresses,
 SDP, credentials and raw RTC reports stay out of UI snapshots and logs. The
 administrator-protected `/api/diagnostics` returns aggregate signaling counters.
 Unknown fields remain unavailable rather than inferred.
+
+## Cloudflare relay for a Discord account
+
+Create a dedicated key in [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/turn/generate-credentials/).
+For GitHub CD, store the key ID and secret in the `production` environment as
+`CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_KEY_SECRET`. The deployment sends
+them on the restricted SSH command’s standard input and writes them into the
+private `shared/release.env`. Run **Deploy VPS** with **Reapply Cloudflare TURN
+production secrets** when rotating the key on an already deployed release.
+To clear CD-managed credentials, remove both secrets and run the same option.
+
+For deployments outside GitHub CD, set the same variables in the app's private
+environment and recreate the app container. Keep the public SFU IPv4 and its
+media UDP port reachable from Cloudflare, which relays media to public IPv4 peers.
+
+In the administrator dashboard, open **Discord → Accounts**, expand the
+account and select **Use Cloudflare relay** under **Media routing**. This takes
+effect on that account's next room join in a current desktop app, including
+joins from a Discord voice channel. People join and watch as usual. The app
+tries Cloudflare for that connection, including any media the participant
+publishes. If credentials cannot be issued or the first connection attempt
+fails, the app tries its usual media routing. Existing connections keep their
+current settings until the next join. While Cloudflare carries the media, the
+desktop app uses the normal default watching budget and adjusts to live
+receiver feedback, since the VPS speed test measures a different path.
+
+The API issues temporary credentials for the remaining room session, and
+keeps the TURN key on the server. Disabling the setting stops new issuance.
+The VPS still sends a copy of each subscribed stream to the relay. Cloudflare
+tracks that traffic under [Realtime pricing](https://developers.cloudflare.com/realtime/sfu/platform/pricing/).
+
+To qualify on the deployed server, watch the same live stream from a selected
+account and an unselected account. Confirm the selected desktop connection
+uses a relay and verify the allocation in Cloudflare Realtime analytics. Unset
+the preference and rejoin to compare playback, loss and RTT from the affected
+network. A connected room alone may indicate successful fallback.
+
+## Screen upload quality history
+
+The administrator **Usage → Screen upload quality** section compares each PC’s
+screen uploads by the SFU’s selected UDP, TCP, TURN, or unknown transport. The
+Cloudflare column records whether the session was offered Cloudflare credentials.
+A TURN sample can come from a different relay if the client fell back.
+
+The SFU supplies packet loss, received video bytes, publisher ICE RTT, and peak
+jitter for active screen upload windows. A window spanning an ICE route change
+is grouped under Unknown. The app saves at most one window per session and
+route every 30 seconds for 14 days. The report shows the last 7 days by default
+and counts sampled windows with at least 2% packet loss. Samples link to
+the existing PC usage identity. The collector keeps candidate addresses, raw
+WebRTC reports, and media out of storage. This server feature works with
+existing desktop releases.
+
+Compare sessions from the same PC at similar stream settings with the relay
+enabled and disabled. The report describes the publisher-to-SFU path. The
+sampling can miss periods with no packets. Viewer freezes also depend on the
+viewer’s connection and device. For quota use,
+Cloudflare reports relay-client egress in
+[TURN analytics](https://developers.cloudflare.com/realtime/turn/analytics/).
+
+## Viewer playback quality history
+
+Updated desktop clients send an aggregate about every 15 seconds while
+subscribed to a screen or camera. The diagnostics panel can stay closed.
+The administrator Usage page shows the last seven days by viewer and
+publisher PC, stream kind, and sampled route. The server retains the windows
+for 14 days. Samples include playback freezes, freeze time, dropped and decoded
+frames, packet loss, jitter, jitter-buffer delay, and selected viewer ICE RTT.
+The publisher route describes overlapping screen upload samples. Multiple
+route labels or a lack of matching upload samples appear as Unknown.
+
+WebRTC reports completed freezes after frames resume. Rates describe the
+reported playback windows and can miss short watches or outages that end the
+subscription. SDK dropped frames describe the WebRTC receiver. They do not
+include frames overwritten in PodeTelar’s presentation queue. Compare the same
+PCs with similar settings and viewer routes.
+The collection sends window totals and a route label, with no media,
+addresses, raw RTC reports, or credentials in the sample. Older clients
+continue to watch normally and do not supply these windows.
 
 ## Linux qualification overlay
 

@@ -192,6 +192,7 @@ pub struct Snapshot {
     pub cameras: Vec<camera::Info>,
     pub refreshing_cameras: bool,
     pub cameras_ready: bool,
+    pub camera_error: String,
     pub encoders: Vec<Encoder>,
     pub metrics: Metrics,
     pub audio: audio::Metrics,
@@ -204,6 +205,7 @@ pub struct Snapshot {
     pub active_selection: Option<SharingSelection>,
     pub self_preview: Latest,
     pub capacity: crate::network::Capacity,
+    pub can_test_connection: bool,
     pub testing_connection: bool,
 }
 
@@ -229,6 +231,7 @@ impl Default for Snapshot {
             cameras: Vec::new(),
             refreshing_cameras: false,
             cameras_ready: false,
+            camera_error: String::new(),
             encoders: Vec::new(),
             metrics: Metrics::default(),
             audio: audio::Metrics::default(),
@@ -241,6 +244,7 @@ impl Default for Snapshot {
             active_selection: None,
             self_preview: Arc::default(),
             capacity: crate::network::Capacity::default(),
+            can_test_connection: false,
             testing_connection: false,
         }
     }
@@ -693,6 +697,7 @@ pub struct Stream {
     pub preview_uploads: Arc<AtomicU64>,
     pub delivery: Arc<Mutex<delivery::Metrics>>,
     delivery_task: JoinHandle<()>,
+    demand_task: JoinHandle<()>,
     diagnostic_task: Option<JoinHandle<()>>,
     config: StreamConfig,
     rate: RateControl,
@@ -726,7 +731,7 @@ impl Drop for StopOnDrop {
 impl Stream {
     pub async fn update_policy(
         mut self,
-        room: &Room,
+        room: &Arc<Room>,
         admission: Admission,
         stop: Arc<AtomicBool>,
         policy: StreamPolicy,
@@ -779,22 +784,43 @@ impl Stream {
         self.video.is_muted()
     }
 
-    pub fn constrain_watchers(&self, room: &Room) {
-        self.rate
-            .set_viewer_cap(crate::playback::requested_cap(room, self.config.kind()));
-    }
-
     pub fn encoder(&self) -> &Encoder {
         &self.config.encoder
     }
     pub fn preview_captures(&self) -> u64 {
         self.preview_capture.gate.captures()
     }
-    pub async fn start(room: &Room, config: StreamConfig, stop: Arc<AtomicBool>) -> Result<Self> {
+
+    pub async fn outbound_bytes(&self) -> Result<(u64, u64)> {
+        async fn bytes(track: LocalTrack) -> Result<u64> {
+            let stats = tokio::time::timeout(Duration::from_millis(500), track.get_stats())
+                .await
+                .context("Outbound media stats timed out.")??;
+            Ok(stats
+                .into_iter()
+                .filter_map(|stat| match stat {
+                    livekit::webrtc::stats::RtcStats::OutboundRtp(rtp) => Some(rtp.sent.bytes_sent),
+                    _ => None,
+                })
+                .sum())
+        }
+        let audio = async {
+            match &self.audio {
+                Some((_, track)) => bytes(LocalTrack::Audio(track.clone())).await,
+                None => Ok(0),
+            }
+        };
+        tokio::try_join!(bytes(LocalTrack::Video(self.video.clone())), audio)
+    }
+    pub async fn start(
+        room: &Arc<Room>,
+        config: StreamConfig,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
         Self::start_with_upload_cap(room, config, stop, None).await
     }
     pub async fn start_with_upload_cap(
-        room: &Room,
+        room: &Arc<Room>,
         mut config: StreamConfig,
         stop: Arc<AtomicBool>,
         upload_cap: Option<u64>,
@@ -808,7 +834,7 @@ impl Stream {
         Ok(active)
     }
     async fn start_with_preview(
-        room: &Room,
+        room: &Arc<Room>,
         config: StreamConfig,
         stop: Arc<AtomicBool>,
         upload_cap: Option<u64>,
@@ -817,6 +843,9 @@ impl Stream {
         let mut lease = StopOnDrop::new(stop.clone());
         let mode = config.mode()?;
         let source = config.source.clone();
+        let camera = source.is_camera();
+        let demand = (!camera).then(|| Arc::new(AtomicBool::new(false)));
+        let video_demand = demand.clone();
         let encoder = config.encoder.clone();
         let cancelled = stop.clone();
         let rate = RateControl::new(mode.bitrate);
@@ -832,6 +861,7 @@ impl Stream {
                 &cancelled,
                 encoding_rate,
                 capture,
+                video_demand,
             )
         })
         .await
@@ -845,7 +875,6 @@ impl Stream {
             width: mode.width,
             height: mode.height,
         });
-        let camera = config.source.is_camera();
         let track = LocalVideoTrack::create_video_track(
             if camera {
                 CAMERA_TRACK_NAME
@@ -916,6 +945,31 @@ impl Stream {
         ));
         let audio_choice = config.audio.clone();
         let exclusions = config.exclusions.clone();
+        let demand_room = room.clone();
+        let demand_stop = stop.clone();
+        let demand_rate = rate.clone();
+        let screen_demand = demand.clone();
+        let demand_codec = config.encoder.codec;
+        let kind = config.kind();
+        let demand_task = tokio::spawn(async move {
+            while !demand_stop.load(Ordering::Acquire) {
+                let (wanted, cap) =
+                    crate::playback::watcher_demand(&demand_room, kind, Some(demand_codec));
+                if let Some(demand) = &screen_demand {
+                    let wanted =
+                        wanted && demand_room.connection_state() == ConnectionState::Connected;
+                    // Keep the last encoder settings while idle. Apply the new
+                    // viewer cap before reopening the encoder gate.
+                    if wanted {
+                        demand_rate.set_viewer_cap(cap);
+                    }
+                    demand.store(wanted, Ordering::Release);
+                } else {
+                    demand_rate.set_viewer_cap(cap);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
         let mut active = Self {
             stop: lease,
             task,
@@ -932,13 +986,14 @@ impl Stream {
             preview_capture,
             delivery,
             delivery_task,
+            demand_task,
             diagnostic_task: None,
             config,
             rate,
             mode,
         };
         if !camera && audio_choice != audio::Choice::Off {
-            let source = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 50);
+            let source = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
             let track = LocalAudioTrack::create_audio_track(
                 AUDIO_TRACK_NAME,
                 RtcAudioSource::Native(source.clone()),
@@ -955,6 +1010,7 @@ impl Stream {
                     counters,
                     Some(source),
                     None,
+                    demand,
                 );
                 outgoing.disable();
                 cancel.store(true, Ordering::Release);
@@ -1013,7 +1069,7 @@ impl Stream {
 
     pub async fn fallback(
         self,
-        room: &Room,
+        room: &Arc<Room>,
         admission: Admission,
         stop: Arc<AtomicBool>,
         config: StreamConfig,
@@ -1097,6 +1153,7 @@ impl Stream {
         if let Some(task) = self.diagnostic_task {
             task.abort();
         }
+        self.demand_task.abort();
         self.delivery_task.abort();
         let _ = self.delivery_task.await;
         let captured = self
@@ -1205,6 +1262,7 @@ struct JoinRoute {
 struct Session {
     admission: Admission,
     room: Arc<Room>,
+    cloudflare_turn: bool,
     events: JoinHandle<()>,
     policy: watch::Receiver<StreamPolicy>,
     policy_updates: JoinHandle<()>,
@@ -1257,19 +1315,32 @@ impl Session {
                 "Dual-sharing qualification requires local media signaling."
             );
         }
-        let options = connection::options(route.transport);
-        let Some((room, mut events)) = ticket
+        let Some(((room, mut events), cloudflare_turn)) = ticket
             .run(
                 async move {
+                    if let Some(options) = connection::cloudflare_options(access.cloudflare_turn)
+                        && let Ok(Ok(connected)) = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            Room::connect(&access.server_url, &access.token, options),
+                        )
+                        .await
+                    {
+                        return Ok((connected, true));
+                    }
                     tokio::time::timeout(
                         Duration::from_secs(15),
-                        Room::connect(&access.server_url, &access.token, options),
+                        Room::connect(
+                            &access.server_url,
+                            &access.token,
+                            connection::options(route.transport),
+                        ),
                     )
                     .await
                     .context("Media connection timed out.")?
+                    .map(|connected| (connected, false))
                     .map_err(|_| anyhow::anyhow!("Could not connect to the media server."))
                 },
-                |(room, _)| async move {
+                |((room, _), _)| async move {
                     let _ = room.close().await;
                 },
             )
@@ -1351,12 +1422,25 @@ impl Session {
         Ok(Some(Self {
             admission: pending_admission.0.take().expect("Accepted room admission"),
             room,
+            cloudflare_turn,
             events,
             policy,
             policy_updates,
             ended_video,
             expected_audio,
         }))
+    }
+
+    fn start_connection_test(&self) -> Option<ConnectionProbe> {
+        // The HTTP speed test goes straight to the VPS. The relayed connection
+        // relies on the normal default capacity and live receiver feedback.
+        if self.cloudflare_turn {
+            return None;
+        }
+        let admission = self.admission.clone();
+        Some(ConnectionProbe(tokio::spawn(async move {
+            admission.measure_connection().await
+        })))
     }
 
     async fn close(self) {
@@ -1502,7 +1586,6 @@ impl Streams {
             return Ok("");
         };
         active.rate.set_upload_cap(cap);
-        active.constrain_watchers(&joined.room);
         if active.finished() {
             let active = slot.take().expect("finished stream");
             active.stop(&joined.room).await?;
@@ -1599,13 +1682,23 @@ async fn worker(
     let _ = gstreamer::Plugin::load_by_name("mediafoundation");
     let sources = sources::enumerate();
     let mut cameras: Vec<camera::Device> = Vec::new();
-    let mut camera_discovery: Option<JoinHandle<Vec<camera::Device>>> = None;
-    let publish_cameras = |cameras: &[camera::Device]| {
+    let mut camera_discovery: Option<JoinHandle<Result<Vec<camera::Device>>>> = None;
+    let publish_cameras = |result: Result<Vec<camera::Device>>| {
         update(&snapshot, |state| {
-            state.cameras = cameras.iter().map(|device| device.info.clone()).collect();
+            match &result {
+                Ok(cameras) => {
+                    state.cameras = cameras.iter().map(|device| device.info.clone()).collect();
+                    state.camera_error.clear();
+                }
+                Err(error) => {
+                    state.cameras.clear();
+                    state.camera_error = error.to_string();
+                }
+            }
             state.refreshing_cameras = false;
             state.cameras_ready = true;
         });
+        result
     };
     let encoders = crate::encoding::encoders();
     let applications =
@@ -1643,8 +1736,7 @@ async fn worker(
                 if camera_discovery.as_ref().is_some_and(JoinHandle::is_finished)
                     && let Some(job) = camera_discovery.take()
                 {
-                    cameras = job.await.unwrap_or_default();
-                    publish_cameras(&cameras);
+                    cameras = publish_cameras(job.await.context("Camera discovery stopped.").and_then(|result| result)).unwrap_or_default();
                 }
                 if probe.as_ref().is_some_and(|job|job.is_finished()) && let Some(job)=probe.take() {
                         let mut result=job.finish().await.unwrap_or_else(|_|crate::network::Capacity{error:"Connection measurement unavailable. Try again in Advanced.".into(),..Default::default()});
@@ -1709,13 +1801,13 @@ async fn worker(
         }
         if let Command::RefreshCameras { preview_release } = command {
             if camera::available() && camera_discovery.is_none() && streams.camera.is_none() {
-                camera_discovery = Some(tokio::task::spawn_blocking(move || {
-                    if let Some(release) = preview_release
-                        && release.wait(&AtomicBool::new(false)).is_err()
-                    {
-                        return Vec::new();
+                camera_discovery = Some(tokio::spawn(async move {
+                    if let Some(release) = preview_release {
+                        tokio::task::spawn_blocking(move || release.wait(&AtomicBool::new(false)))
+                            .await
+                            .context("Camera preview worker stopped.")??;
                     }
-                    camera::enumerate()
+                    camera::discover().await
                 }));
             } else if camera_discovery.is_none() {
                 update(&snapshot, |state| state.refreshing_cameras = false);
@@ -1747,6 +1839,7 @@ async fn worker(
                     capacity = crate::network::Capacity::default();
                     update(&snapshot, |state| {
                         state.capacity = capacity.clone();
+                        state.can_test_connection = false;
                         state.testing_connection = false;
                     });
                     playback = crate::playback::Playback::new();
@@ -1779,17 +1872,15 @@ async fn worker(
                     )
                     .await?;
                     if let Some(joined) = joined {
-                        let admission = joined.admission.clone();
-                        probe = Some(ConnectionProbe(tokio::spawn(async move {
-                            admission.measure_connection().await
-                        })));
+                        probe = joined.start_connection_test();
                         update(&snapshot, |state| {
                             state.connection = "connected";
                             state.profile_access = Some(joined.admission.clone());
                             state.stream_policy = joined.policy.borrow().clone();
                             state.policy_notice = "";
                             state.room_name = joined.admission.room_name.clone();
-                            state.testing_connection = true;
+                            state.can_test_connection = !joined.cloudflare_turn;
+                            state.testing_connection = probe.is_some();
                         });
                         session = Some(joined);
                     } else {
@@ -1832,24 +1923,36 @@ async fn worker(
                                 .or_else(|| encoders.first())
                                 .context("Choose an available hardware encoder.")?
                                 .clone();
-                            if camera_discovery.is_some()
+                            if cfg!(target_os = "macos")
+                                || camera_discovery.is_some()
                                 || device_id.is_empty()
                                 || !cameras.iter().any(|device| device.info.id == device_id)
                             {
-                                let job = camera_discovery.take().unwrap_or_else(|| {
-                                    tokio::task::spawn_blocking(camera::enumerate)
-                                });
-                                cameras = job.await.unwrap_or_default();
-                                publish_cameras(&cameras);
+                                let mut job = camera_discovery
+                                    .take()
+                                    .unwrap_or_else(|| tokio::spawn(camera::discover()));
+                                let cancelled = async {
+                                    while !stop.load(Ordering::Acquire) {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                };
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = cancelled => {
+                                        job.abort();
+                                        update(&snapshot, |state| state.refreshing_cameras = false);
+                                        anyhow::bail!("Capture request was cancelled.");
+                                    }
+                                    result = &mut job => result.context("Camera discovery stopped.").and_then(|result| result),
+                                };
+                                cameras = publish_cameras(result)?;
                             }
                             anyhow::ensure!(
                                 !stop.load(Ordering::Acquire),
                                 "Capture request was cancelled."
                             );
                             let device = if device_id.is_empty() {
-                                cameras.first().context(
-                                    "No camera found. Check Windows camera permissions and refresh.",
-                                )?
+                                cameras.first().context(camera::NO_CAMERA)?
                             } else {
                                 cameras
                                     .iter()
@@ -1966,6 +2069,7 @@ async fn worker(
                     capacity = crate::network::Capacity::default();
                     update(&snapshot, |state| {
                         state.capacity = capacity.clone();
+                        state.can_test_connection = false;
                         state.testing_connection = false;
                     });
                     if let Some(joined) = session.as_ref() {
@@ -2012,14 +2116,10 @@ async fn worker(
                 }
                 Command::MeasureConnection => {
                     let joined = session.as_ref().context("Join a room first.")?;
-                    if let Some(job) = probe.take() {
-                        job.abort();
-                    }
-                    let admission = joined.admission.clone();
-                    probe = Some(ConnectionProbe(tokio::spawn(async move {
-                        admission.measure_connection().await
-                    })));
-                    update(&snapshot, |state| state.testing_connection = true);
+                    probe = joined.start_connection_test();
+                    update(&snapshot, |state| {
+                        state.testing_connection = probe.is_some()
+                    });
                 }
                 Command::Watch { id, kind, enabled } => {
                     session.as_ref().context("Join a room first.")?;

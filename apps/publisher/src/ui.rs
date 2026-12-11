@@ -1254,7 +1254,10 @@ impl PublisherUi {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
-                        state.connection == "connected" && !state.testing_connection && !state.busy,
+                        state.connection == "connected"
+                            && state.can_test_connection
+                            && !state.testing_connection
+                            && !state.busy,
                         egui::Button::new(tr(if state.capacity.download_bps.is_some() || failed {
                             "Test again"
                         } else {
@@ -1816,6 +1819,16 @@ impl PublisherUi {
                             ui.spacing_mut().slider_width = slider_size.y;
                             ui.spacing_mut().slider_rail_height = 3.0;
                             let widgets = &mut ui.visuals_mut().widgets;
+                            // egui extends the selected fill by the rail's corner radius.
+                            // Keep that extension under the thumb and preserve its bounds at both ends.
+                            for widget in [
+                                &mut widgets.inactive,
+                                &mut widgets.hovered,
+                                &mut widgets.active,
+                            ] {
+                                widget.corner_radius = egui::CornerRadius::same(1);
+                                widget.expansion = 0.0;
+                            }
                             widgets.inactive.bg_fill = p.control_hover;
                             widgets.inactive.fg_stroke = egui::Stroke::new(3.0, p.accent);
                             for widget in [&mut widgets.hovered, &mut widgets.active] {
@@ -3077,7 +3090,7 @@ impl PublisherUi {
     }
 
     fn can_start_camera(&self, state: &Snapshot) -> bool {
-        cfg!(windows)
+        camera::SUPPORTED
             && state.connection == "connected"
             && !state.busy
             && !state.refreshing_cameras
@@ -3188,8 +3201,8 @@ impl PublisherUi {
                                             self.start_camera();
                                         }
                                     }
-                                    camera_action.on_disabled_hover_text(tr(if !cfg!(windows) {
-                                        "Camera sharing is available on Windows."
+                                    camera_action.on_disabled_hover_text(tr(if !camera::SUPPORTED {
+                                        "Camera sharing is unavailable on this platform."
                                     } else if state.encoders.is_empty() {
                                         "No supported hardware encoder was found. You can still watch compatible streams."
                                     } else if state.refreshing_cameras {
@@ -3212,7 +3225,7 @@ impl PublisherUi {
                                             || (setup == SharingSetup::Camera && self.sharing_setup == Some(SharingSetup::CameraAdvanced));
                                         self.clear_picker();
                                         self.sharing_setup = (!was_open).then_some(setup);
-                                        if self.sharing_setup == Some(SharingSetup::Camera) && cfg!(windows) && !camera_live {
+                                        if self.sharing_setup == Some(SharingSetup::Camera) && camera::SUPPORTED && !camera_live {
                                             self.refresh_cameras();
                                         }
                                     }
@@ -3295,7 +3308,7 @@ impl PublisherUi {
                             self.sharing_setup = None;
                             self.clear_picker();
                         }
-                        if (screen || cfg!(windows))
+                        if (screen || camera::SUPPORTED)
                             && ui
                                 .add(
                                     egui::Button::new(skin::strong(
@@ -3354,7 +3367,7 @@ impl PublisherUi {
         let preview = if !refresh
             && self.sharing_setup == Some(SharingSetup::Camera)
             && setup == SharingSetup::Camera
-            && cfg!(windows)
+            && camera::SUPPORTED
             && !state.camera_sharing
             && !state.camera_pending
             && !self.controller.cameras_refreshing()
@@ -3383,8 +3396,8 @@ impl PublisherUi {
     }
 
     fn camera_setup_fields(&mut self, ui: &mut egui::Ui, state: &Snapshot) -> bool {
-        if !cfg!(windows) {
-            ui.label(tr("Camera sharing is available on Windows."));
+        if !camera::SUPPORTED {
+            ui.label(tr("Camera sharing is unavailable on this platform."));
             return false;
         }
         let camera_live = state.camera_sharing || state.camera_pending;
@@ -3397,9 +3410,11 @@ impl PublisherUi {
             });
         }
         if state.cameras_ready && state.cameras.is_empty() && !state.refreshing_cameras {
-            ui.label(tr(
-                "No camera found. Check Windows camera permissions and refresh.",
-            ));
+            ui.label(tr(if state.camera_error.is_empty() {
+                camera::NO_CAMERA
+            } else {
+                &state.camera_error
+            }));
         }
         let refresh = ui
             .add_enabled_ui(!camera_live && !state.refreshing_cameras, |ui| {
@@ -5640,10 +5655,11 @@ mod tests {
     }
 
     #[test]
-    fn speaker_opens_a_vertical_slider_and_changes_volume_at_the_bottom() {
+    fn speaker_opens_a_vertical_slider_with_fill_below_the_thumb() {
         let mut app = app();
         let ctx = egui::Context::default();
         configure_theme(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let tile = Tile {
             id: "volume-test".into(),
             kind: crate::preview::Kind::Screen,
@@ -5654,7 +5670,7 @@ mod tests {
             presentation: Default::default(),
             frames: Default::default(),
             received_bps: Default::default(),
-            volume: std::sync::Arc::new(63.into()),
+            volume: std::sync::Arc::new(15.into()),
             audio: Default::default(),
             status: String::new(),
         };
@@ -5710,7 +5726,7 @@ mod tests {
         let speaker = stop + egui::vec2(36.0, 0.0);
         let popup = click(speaker);
         assert!(egui::Popup::is_any_open(&ctx));
-        assert_eq!(tile.volume.load(Ordering::Relaxed), 63);
+        assert_eq!(tile.volume.load(Ordering::Relaxed), 15);
         let rail = popup
             .shapes
             .iter()
@@ -5728,8 +5744,34 @@ mod tests {
             (rail.center().x - speaker.x).abs() <= 2.0,
             "Rail {rail:?} should align with the speaker at {speaker:?}"
         );
-        click(rail.center_bottom() - egui::vec2(0.0, 1.0));
-        assert_eq!(tile.volume.load(Ordering::Relaxed), 0);
+        let assert_slider_geometry = |output: &egui::FullOutput| {
+            let accent = palette().accent;
+            let rects = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect.center().x == rail.center().x => Some(rect),
+                _ => None,
+            });
+            let fill = rects
+                .clone()
+                .find(|rect| rect.rect.width() == rail.width() && rect.fill == accent)
+                .expect("Accent fill on the volume rail");
+            let thumb = rects
+                .filter(|rect| rect.rect.width() > rail.width())
+                .find(|rect| rect.fill == accent || rect.stroke.color == accent)
+                .expect("Volume thumb");
+            assert!(fill.rect.top() >= thumb.rect.top());
+            assert!(thumb.rect.top() >= rail.top() - 0.01);
+            assert!(thumb.rect.bottom() <= rail.bottom() + 0.01);
+        };
+        assert_slider_geometry(&popup);
+
+        let inset = egui::vec2(0.0, 1.0);
+        for (position, value) in [
+            (rail.center_bottom() - inset, 0),
+            (rail.center_top() + inset, 100),
+        ] {
+            assert_slider_geometry(&click(position));
+            assert_eq!(tile.volume.load(Ordering::Relaxed), value);
+        }
         assert!(egui::Popup::is_any_open(&ctx));
     }
 
@@ -6031,7 +6073,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn camera_dock_starts_the_default_without_opening_settings() {
         let mut app = app();
         let state = Snapshot {

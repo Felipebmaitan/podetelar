@@ -1,15 +1,18 @@
 //! Remove obsolete profiles without reading or restoring their contents.
 use std::path::PathBuf;
 
-fn guest_path() -> Option<PathBuf> {
+pub fn app_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
     #[cfg(target_os = "macos")]
     let root = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
     #[cfg(not(any(windows, target_os = "macos")))]
     let root = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME")?);
-    root.is_absolute()
-        .then(|| root.join("PodeTelar").join("guest-name.json"))
+    root.is_absolute().then(|| root.join("PodeTelar"))
+}
+
+fn guest_path() -> Option<PathBuf> {
+    Some(app_dir()?.join("guest-name.json"))
 }
 pub fn appearance_path() -> Option<PathBuf> {
     Some(guest_path()?.with_file_name("appearance.json"))

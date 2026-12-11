@@ -2,6 +2,17 @@ use crate::quality::{self, Bitrate, Codec, Mode, Settings, StreamPolicy};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
+#[cfg(target_os = "macos")]
+#[path = "camera/macos.rs"]
+pub(crate) mod macos;
+
+pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
+pub const NO_CAMERA: &str = if cfg!(target_os = "macos") {
+    "No camera found. Connect a camera and refresh."
+} else {
+    "No camera found. Check Windows camera permissions and refresh."
+};
+
 pub const MIN_BITRATE: u64 = 500_000;
 pub const MAX_BITRATE: u64 = 8_000_000;
 pub const FRAME_RATES: [u32; 3] = [24, 30, 60];
@@ -60,6 +71,8 @@ pub struct Device {
     pub info: Info,
     #[cfg(windows)]
     device: gstreamer::Device,
+    #[cfg(target_os = "macos")]
+    device: macos::Device,
 }
 
 pub fn available() -> bool {
@@ -68,7 +81,7 @@ pub fn available() -> bool {
         gstreamer::ElementFactory::find("mfvideosrc").is_some()
     }
     #[cfg(not(windows))]
-    false
+    SUPPORTED
 }
 
 pub fn enumerate() -> Vec<Device> {
@@ -112,8 +125,18 @@ pub fn enumerate() -> Vec<Device> {
         }
         devices
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::enumerate()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
+}
+
+pub async fn discover() -> Result<Vec<Device>> {
+    #[cfg(target_os = "macos")]
+    macos::request_access().await?;
+    Ok(tokio::task::spawn_blocking(enumerate).await?)
 }
 
 #[cfg(windows)]
@@ -231,10 +254,14 @@ impl Device {
                 }),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            self.device.source(&self.info, quality)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = quality;
-            anyhow::bail!("Camera sharing is available on Windows.");
+            anyhow::bail!("Camera sharing is unavailable on this platform.");
         }
     }
 }

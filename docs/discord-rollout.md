@@ -50,5 +50,5 @@ cancellation, bot permissions/member nickname/avatar lookup, two signed-in users
 converging on one room, A-to-B moves while sharing/watching, confirmed voice leave,
 bot restart/recovery, and an independent guest remaining connected. Confirm that
 capture and subscriptions end and never resume automatically in the destination.
-Also check the installed image picker and macOS Keychain on their actual platforms.
+Also check the installed image picker on its actual platform.
 No real Discord credentials were available for those external checks in this run.

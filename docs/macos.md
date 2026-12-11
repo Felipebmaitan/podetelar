@@ -24,11 +24,21 @@ this does not establish 4K120 or every M-series chip's performance.
 
 The Finder application launches a native GUI without a terminal. Its media UI
 has a nested application bundle so macOS can identify its window and permissions
-independently of the outer update/link host. Launch Services
+independently of the outer update/link host. Remembered Discord logins are
+stored in owner-only (`0600`) per-server files under
+`~/Library/Application Support/PodeTelar/credentials/` instead of the legacy
+login Keychain, avoiding repeated password prompts on ad-hoc signed updates.
+Users upgrading from a previous Keychain-backed build sign in once; the earlier
+server login expires after 30 days or can be revoked from the Discord dashboard.
+Launch Services
 routes `podetelar://` invitations through the app host and the authenticated
 local activation bridge. Screen sharing and screen subscriptions use explicit
-controls. Live cameras are subscribed automatically when the hardware and watching
-allowance permit. Grant Screen & System Audio Recording permission
+controls. Use **Share camera** in the room dock to share your default camera, or
+open **Camera settings** to pick a device and see a mirrored local preview.
+Allow camera access when macOS asks. If you previously denied it, enable
+PodeTelar under **System Settings → Privacy & Security → Camera**, then try
+again. Camera sharing sends video only. Live cameras are subscribed
+automatically when the hardware and watching allowance permit. Grant Screen & System Audio Recording permission
 to PodeTelar when macOS requests it. The publisher retries source discovery
 automatically while the recording warning is visible. Capture never opens a
 microphone. Desktop audio excludes PodeTelar and Discord; application/window audio

@@ -20,6 +20,8 @@ pub enum Target {
     Pattern,
     #[cfg(windows)]
     Camera(camera::Input),
+    #[cfg(target_os = "macos")]
+    Camera(camera::macos::Input),
 }
 
 #[derive(Clone)]
@@ -30,7 +32,7 @@ pub struct Source {
 
 impl Source {
     pub fn is_camera(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if matches!(self.target, Target::Camera(_)) {
             return true;
         }

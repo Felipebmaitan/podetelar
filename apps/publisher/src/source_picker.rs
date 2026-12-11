@@ -429,9 +429,9 @@ fn capture_frames(
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    #[ignore = "requires a named Windows camera"]
+    #[ignore = "requires a named, authorized camera"]
     fn physical_camera_produces_live_local_frames_and_can_be_reopened() {
         let name = std::env::var("PODETELAR_TEST_CAMERA").expect("Name a local camera");
         gst::init().unwrap();

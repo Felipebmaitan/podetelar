@@ -49,7 +49,7 @@ before switching. Starting screen or camera sharing and watching a screen remain
 The room dock groups screen and camera sharing separately. Open the arrow on
 **Share screen** to choose a capture source or adjust stream quality. While
 sharing, use the same arrow to apply changes. The camera menu has separate
-quality settings. Click **Share camera** to start with the default Windows capture
+quality settings. Click **Share camera** to start with the default capture
 device. The arrow opens **Camera settings**, where you can choose another camera
 or switch back to **Default camera**. PodeTelar remembers an explicit selection.
 If it is disconnected, reconnect it or choose another device. Windows camera
@@ -63,7 +63,7 @@ Camera streams publish only video and prefer compatible hardware H.264. A partic
 camera together. Each stop control ends its own stream. Stop the camera before
 changing its settings.
 Watching cameras requires a native app version with camera playback support.
-Camera capture is currently Windows-only. The stage toolbar offers Grid, Spotlight and Focus.
+Camera capture is available on Windows and [Apple Silicon macOS](macos.md). The stage toolbar offers Grid, Spotlight and Focus.
 Spotlight keeps one stream large and the others in a scrollable strip. Highlighting a stream changes the layout.
 Camera tiles subscribe automatically when the watching allowance permits. Your
 own camera preview is live and mirrored while visible. The orientation of the

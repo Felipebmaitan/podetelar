@@ -34,10 +34,7 @@ async function cameraId(
   defaultIfSelected = false,
 ) {
   const name = process.env.PODETELAR_TEST_CAMERA;
-  test.skip(
-    !name || !isolated,
-    "Choose a camera for the isolated Windows SFU run.",
-  );
+  test.skip(!name || !isolated, "Choose a camera for the isolated SFU run.");
   const devices = (await nativeRequest("--cameras", {}).result) as {
     id: string;
     name: string;
@@ -102,7 +99,7 @@ test("camera Automatic selects the target for the encoder codec", async ({
   }
 });
 
-test("an explicitly selected Windows camera publishes and starts playing automatically", async ({
+test("an explicitly selected native camera publishes and starts playing automatically", async ({
   request,
   baseURL,
 }) => {

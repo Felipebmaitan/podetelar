@@ -1660,10 +1660,18 @@ async fn recover_screen_sources(snapshot: Arc<Mutex<Snapshot>>, shutdown: Arc<Sh
             state.sources = sources.into_iter().map(|source| source.info).collect();
             state.screen_recording_warning = false;
         });
-        if !shutdown.requested.load(Ordering::Acquire)
-            && let Ok(Ok(applications)) = tokio::task::spawn_blocking(audio::applications).await
-        {
-            update(&snapshot, |state| state.applications = applications);
+        // A slow or temporarily unavailable audio inventory must not delay
+        // video recovery or leave the application catalog permanently empty.
+        let mut delay = Duration::from_secs(1);
+        while !shutdown.requested.load(Ordering::Acquire) {
+            if let Ok(Ok(applications)) = tokio::task::spawn_blocking(audio::applications).await {
+                if !shutdown.requested.load(Ordering::Acquire) {
+                    update(&snapshot, |state| state.applications = applications);
+                }
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
         }
         return;
     }

@@ -175,6 +175,7 @@ impl ValidationTracker {
     ) -> Result<()> {
         match outcome {
             sources::Validation::Valid => {
+                self.check_deadline(now)?;
                 self.transient_since = None;
                 Ok(())
             }
@@ -258,8 +259,10 @@ impl LiveValidator {
                             }
                             drop(guard);
                             let probe_started = Instant::now();
+                            let cancelled =
+                                || cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
                             let outcome =
-                                sources::validate_live_cancellable(&source, Some(&cancel));
+                                sources::validate_live_cancellable(&source, Some(&cancelled));
                             if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
                                 break;
                             }
@@ -1072,7 +1075,27 @@ mod camera_view_tests {
                 .check_deadline(start + Duration::from_secs(6))
                 .is_err()
         );
-        // Recovery resets the transient error deadline.
+        // A Valid probe landing after the deadline has expired must not clear it.
+        let mut expired = ValidationTracker::new(Duration::from_secs(6));
+        assert!(
+            expired
+                .record_probe(
+                    sources::Validation::TransientError,
+                    start,
+                    start + Duration::from_secs(2),
+                )
+                .is_ok()
+        );
+        assert!(
+            expired
+                .record_probe(
+                    sources::Validation::Valid,
+                    start + Duration::from_secs(5),
+                    start + Duration::from_secs(6),
+                )
+                .is_err()
+        );
+        // Recovery before the deadline resets the transient error deadline.
         assert!(
             tracker
                 .record_probe(

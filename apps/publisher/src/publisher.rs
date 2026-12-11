@@ -1736,9 +1736,15 @@ impl SourceDiscovery {
         self.job = Some(tokio::task::spawn_blocking(move || {
             run_discovery_with(
                 &shutdown.requested,
-                |cancel| sources::discover_cancellable(Some(cancel)),
+                |cancel| {
+                    let cancelled = || cancel.load(Ordering::Acquire);
+                    sources::discover_cancellable(Some(&cancelled))
+                },
                 crate::encoding::encoders,
-                |cancel| audio::applications_cancellable(Some(cancel)),
+                |cancel| {
+                    let cancelled = || cancel.load(Ordering::Acquire);
+                    audio::applications_cancellable(Some(&cancelled))
+                },
             )
         }));
     }

@@ -261,12 +261,11 @@ pub fn query<T: serde::de::DeserializeOwned>(action: &str, request: Value) -> Re
 pub fn query_cancellable<T: serde::de::DeserializeOwned>(
     action: &str,
     request: Value,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&dyn Fn() -> bool>,
 ) -> Result<T> {
-    use std::sync::atomic::Ordering;
     // ScreenCaptureKit can wait indefinitely for permission/a dead system service.
     // Always retain and reap the helper, including read errors, cancellations, and timeouts.
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    if cancel.is_some_and(|cancelled| cancelled()) {
         anyhow::bail!("macOS capture query was cancelled.");
     }
     let mut child = spawn(action, &request)?;
@@ -280,7 +279,7 @@ pub fn query_cancellable<T: serde::de::DeserializeOwned>(
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let status = loop {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if cancel.is_some_and(|cancelled| cancelled()) {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -319,9 +318,7 @@ struct Item {
 pub fn discover() -> crate::sources::Discovery {
     discover_cancellable(None)
 }
-pub fn discover_cancellable(
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> crate::sources::Discovery {
+pub fn discover_cancellable(cancel: Option<&dyn Fn() -> bool>) -> crate::sources::Discovery {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Source>)>> =
         std::sync::Mutex::new(None);
     let cache = CACHE
@@ -364,7 +361,7 @@ pub fn enumerate() -> Vec<Source> {
         }
     }
 }
-fn enumerate_now(cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Vec<Source>> {
+fn enumerate_now(cancel: Option<&dyn Fn() -> bool>) -> Result<Vec<Source>> {
     Ok(
         query_cancellable::<Vec<Item>>("enumerate", json!({"action":"enumerate"}), cancel)?
             .into_iter()
@@ -389,7 +386,7 @@ fn enumerate_now(cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Vec<S
 }
 pub fn validate_status_cancellable(
     source: &Source,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&dyn Fn() -> bool>,
 ) -> crate::sources::Validation {
     use crate::sources::Validation;
     // Active validation includes minimized/off-Space windows so hiding or

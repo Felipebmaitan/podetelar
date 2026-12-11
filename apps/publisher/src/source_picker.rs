@@ -82,7 +82,13 @@ impl CameraRelease {
 impl Preview {
     pub fn new() -> Self {
         Self::with_capture(|info, cancelled| {
-            let source = sources::enumerate()
+            let sources = match sources::discover_cancellable(Some(cancelled)) {
+                sources::Discovery::Available(sources) => sources,
+                sources::Discovery::PermissionDenied | sources::Discovery::Unavailable => {
+                    return None;
+                }
+            };
+            let source = sources
                 .into_iter()
                 .find(|source| source.info.id == info.id)?;
             capture(&source, cancelled).ok()
@@ -319,7 +325,9 @@ fn capture_frames(
     publish: &mut dyn FnMut(ColorImage),
 ) -> Result<()> {
     ensure!(
-        !cancelled() && sources::validate(source),
+        !cancelled()
+            && sources::validate_live_cancellable(source, Some(cancelled))
+                == sources::Validation::Valid,
         "Source unavailable."
     );
     #[cfg(any(windows, target_os = "macos"))]

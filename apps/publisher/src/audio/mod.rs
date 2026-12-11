@@ -62,7 +62,7 @@ pub fn applications() -> Result<Vec<Application>> {
     applications_cancellable(None)
 }
 
-pub fn applications_cancellable(cancel: Option<&AtomicBool>) -> Result<Vec<Application>> {
+pub fn applications_cancellable(cancel: Option<&dyn Fn() -> bool>) -> Result<Vec<Application>> {
     #[cfg(windows)]
     {
         let _ = cancel;

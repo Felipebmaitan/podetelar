@@ -63,7 +63,7 @@ pub enum Discovery {
     Unavailable,
 }
 
-pub fn discover_cancellable(cancel: Option<&std::sync::atomic::AtomicBool>) -> Discovery {
+pub fn discover_cancellable(cancel: Option<&dyn Fn() -> bool>) -> Discovery {
     #[cfg(target_os = "macos")]
     {
         crate::macos::discover_cancellable(cancel)
@@ -103,10 +103,7 @@ pub fn validate(source: &Source) -> bool {
     validate_live_cancellable(source, None) == Validation::Valid
 }
 
-pub fn validate_live_cancellable(
-    source: &Source,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Validation {
+pub fn validate_live_cancellable(source: &Source, cancel: Option<&dyn Fn() -> bool>) -> Validation {
     #[cfg(windows)]
     {
         let _ = cancel;

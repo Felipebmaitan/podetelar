@@ -18,7 +18,7 @@ struct Item: Encodable {
 }
 struct Application: Encodable { let id: String; let label: String }
 struct WindowIdentity: Encodable { let created: UInt64; let protected: Bool }
-struct ProcessIdentity: Equatable, Comparable {
+struct ProcessIdentity: Equatable, Comparable, Hashable {
     let pid: Int32
     let started: UInt64
     static func < (lhs: ProcessIdentity, rhs: ProcessIdentity) -> Bool {
@@ -114,6 +114,7 @@ func evaluateAncestry(
     ownerCreated: UInt64?,
     exclusions: Set<String>,
     appsByPid: [Int32: SCRunningApplication],
+    excludedIdentities: Set<ProcessIdentity> = [],
     requiredRoot: ProcessIdentity? = nil
 ) -> (status: AncestryStatus, inRequiredTree: Bool) {
     if pid == ProcessInfo.processInfo.processIdentifier || pid == getppid() {
@@ -125,6 +126,9 @@ func evaluateAncestry(
     var inTree = false
     for _ in 0..<32 {
         guard current > 1, visited.insert(current).inserted else { return (.unknown, false) }
+        if excludedIdentities.contains(ProcessIdentity(pid: current, started: info.started)) {
+            return (.protected, false)
+        }
         if let root = requiredRoot, current == root.pid, info.started == root.started {
             inTree = true
         }
@@ -136,10 +140,12 @@ func evaluateAncestry(
             exclusions: exclusions,
             appsByPid: appsByPid
         )
+        // Re-verify this node's generation after reading metadata so two PID
+        // generations cannot be mixed at any ancestor hop.
+        guard processInfo(current)?.started == info.started else { return (.unknown, false) }
         if status != .allowed { return (status, false) }
         let parentPid = info.ppid
         if parentPid <= 1 {
-            // Re-verify candidate generation stability so two PID generations cannot be mixed.
             guard processInfo(pid)?.started == initialInfo.started else { return (.unknown, false) }
             return (.allowed, inTree)
         }
@@ -197,6 +203,8 @@ func fail(line: UInt = #line) -> Never {
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
     var audioProcesses: [ProcessIdentity] = []
+    var excludedIdentities = Set<ProcessIdentity>()
+    var consecutiveRefreshErrors = 0
     var pinnedOwnerCreated: UInt64?
     var targetWidth = 0
     var targetHeight = 0
@@ -307,8 +315,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let exclusions = Set(request.exclusions ?? [])
         let ownerCreated = request.ownerCreated ?? pinnedOwnerCreated
         let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
+        // Prune exited processes from remembered exclusions while keeping surviving reparented children excluded.
+        excludedIdentities = excludedIdentities.filter { processInfo($0.pid)?.started == $0.started }
         func eligibleIdentity(_ app: SCRunningApplication, requiredRoot: ProcessIdentity? = nil) -> ProcessIdentity? {
             guard let info = processInfo(app.processID) else { return nil }
+            let identity = ProcessIdentity(pid: app.processID, started: info.started)
             let evaluated = evaluateAncestry(
                 for: app.processID,
                 initialInfo: info,
@@ -316,8 +327,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 ownerCreated: ownerCreated,
                 exclusions: exclusions,
                 appsByPid: appsByPid,
+                excludedIdentities: excludedIdentities,
                 requiredRoot: requiredRoot
             )
+            if evaluated.status == .protected {
+                excludedIdentities.insert(identity)
+                return nil
+            }
             guard evaluated.status == .allowed, requiredRoot == nil || evaluated.inRequiredTree else {
                 return nil
             }
@@ -326,7 +342,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 return nil
             }
             guard processInfo(app.processID)?.started == info.started else { return nil }
-            return ProcessIdentity(pid: app.processID, started: info.started)
+            return identity
         }
         var chosenApps: [SCRunningApplication] = []
         var chosenIdentities: [ProcessIdentity] = []
@@ -366,11 +382,24 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     @MainActor func refreshAudio(_ request: Request) async throws {
         guard audio, let stream else { return }
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-        let (filter, processes) = audioFilter(request, content)
-        if processes != audioProcesses {
-            try await stream.updateContentFilter(filter)
-            audioProcesses = processes
+        if let pid = request.pid, let created = request.created, processInfo(pid)?.started != created {
+            fail()
+        }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            let (filter, processes) = audioFilter(request, content)
+            if processes != audioProcesses {
+                try await stream.updateContentFilter(filter)
+                audioProcesses = processes
+            }
+            consecutiveRefreshErrors = 0
+        } catch {
+            // Keep the existing positive-membership filter across brief ScreenCaptureKit
+            // hiccups, but still fail closed if refresh failures persist.
+            consecutiveRefreshErrors += 1
+            if consecutiveRefreshErrors >= 5 {
+                throw error
+            }
         }
     }
     @MainActor func start(_ request: Request) async throws {

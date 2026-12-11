@@ -515,28 +515,13 @@ impl Encoding {
     }
 
     fn validate_dimensions(&self) -> Result<()> {
-        // Windows Graphics Capture fits resized input into the existing stream.
-        #[cfg(not(target_os = "macos"))]
+        // Windows Graphics Capture and macOS ScreenCaptureKit fit resized input
+        // into the negotiated stream without tearing down an active share.
         if matches!(
             self.capture.target,
             Target::Window { .. } | Target::Monitor(_)
         ) {
             return Ok(());
-        }
-
-        #[cfg(target_os = "macos")]
-        if matches!(
-            self.capture.target,
-            Target::Window { .. } | Target::Monitor(_)
-        ) {
-            let actual = crate::macos::enumerate()
-                .into_iter()
-                .find(|source| source.info.id == self.capture.info.id)
-                .context("The capture source closed.")?;
-            ensure!(
-                actual.info.width >= self.mode.width && actual.info.height >= self.mode.height,
-                "Source is smaller than the selected stream resolution. Choose a smaller resolution and share again."
-            );
         }
 
         let caps = self

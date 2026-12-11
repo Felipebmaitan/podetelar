@@ -330,18 +330,31 @@ fn enumerate_now() -> Vec<Source> {
         .collect()
 }
 pub fn validate(source: &Source) -> bool {
-    matches!(source.target, Target::Pattern | Target::Camera(_))
-        || enumerate().iter().any(|s| {
-            s.info.id == source.info.id
-                && match (&s.target, &source.target) {
-                    (
-                        Target::Window { handle: a, pid: x },
-                        Target::Window { handle: b, pid: y },
-                    ) => a == b && x == y,
-                    (Target::Monitor(a), Target::Monitor(b)) => a == b,
-                    _ => false,
-                }
-        })
+    // Active validation includes minimized/off-Space windows so hiding or
+    // switching Spaces does not tear down an active share.
+    match &source.target {
+        Target::Pattern | Target::Camera(_) => true,
+        Target::Window { handle, pid } => {
+            let (Ok(id), Ok(pid)) = (u32::try_from(*handle), i32::try_from(*pid)) else {
+                return false;
+            };
+            query::<bool>(
+                "validate",
+                json!({"action": "validate", "kind": "window", "id": id, "pid": pid}),
+            )
+            .unwrap_or(false)
+        }
+        Target::Monitor(id) => {
+            let Ok(id) = u32::try_from(*id) else {
+                return false;
+            };
+            query::<bool>(
+                "validate",
+                json!({"action": "validate", "kind": "monitor", "id": id}),
+            )
+            .unwrap_or(false)
+        }
+    }
 }
 /// Drops before the pipeline: kill closes a blocked pipe, then join its reader.
 /// appsrc never blocks, and only two frames can remain queued.
@@ -434,9 +447,24 @@ pub fn video(
     height: u32,
     fps: u32,
 ) -> Result<Option<VideoCapture>> {
-    let (kind, id) = match &source.target {
-        Target::Window { handle, .. } => ("window", *handle),
-        Target::Monitor(id) => ("monitor", *id),
+    let request = match &source.target {
+        Target::Window { handle, pid } => json!({
+            "action": "video",
+            "kind": "window",
+            "id": *handle,
+            "pid": *pid,
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }),
+        Target::Monitor(id) => json!({
+            "action": "video",
+            "kind": "monitor",
+            "id": *id,
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }),
         Target::Pattern => return Ok(None),
         Target::Camera(input) => {
             let capture =
@@ -449,7 +477,7 @@ pub fn video(
         pipeline,
         "capture",
         "video",
-        json!({"action":"video","kind":kind,"id":id,"width":width,"height":height,"fps":fps}),
+        request,
         gst::Caps::builder("video/x-raw")
             .field("format", "BGRA")
             .field("width", width as i32)

@@ -188,6 +188,7 @@ pub struct Snapshot {
     pub camera_mode: Option<Mode>,
     pub camera_feed: Option<Arc<crate::encoding::CameraFeed>>,
     pub sources: Vec<SourceInfo>,
+    pub screen_recording_warning: bool,
     pub cameras: Vec<camera::Info>,
     pub refreshing_cameras: bool,
     pub cameras_ready: bool,
@@ -226,6 +227,7 @@ impl Default for Snapshot {
             camera_mode: None,
             camera_feed: None,
             sources: Vec::new(),
+            screen_recording_warning: false,
             cameras: Vec::new(),
             refreshing_cameras: false,
             cameras_ready: false,
@@ -322,6 +324,24 @@ struct Shutdown {
     requested: AtomicBool,
     finished: AtomicBool,
     wake: tokio::sync::Notify,
+}
+
+impl Shutdown {
+    fn request(&self) {
+        if !self.requested.swap(true, Ordering::AcqRel) {
+            self.wake.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) {
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.requested.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
 }
 
 struct WorkerCompletion(Arc<Shutdown>);
@@ -517,9 +537,7 @@ impl Controller {
     pub fn begin_shutdown(&self) {
         self.join_cancellation.cancel();
         self.cancel_capture();
-        if !self.shutdown.requested.swap(true, Ordering::AcqRel) {
-            self.shutdown.wake.notify_one();
-        }
+        self.shutdown.request();
     }
 
     pub fn shutdown_finished(&self) -> bool {
@@ -1639,6 +1657,77 @@ impl Streams {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+async fn recover_screen_sources_with<E, A>(
+    snapshot: Arc<Mutex<Snapshot>>,
+    shutdown: Arc<Shutdown>,
+    active: Arc<AtomicBool>,
+    interval: Duration,
+    enumerate: E,
+    applications: A,
+) where
+    E: Fn() -> Vec<Source> + Send + Sync + 'static,
+    A: Fn() -> Result<Vec<audio::Application>> + Send + Sync + 'static,
+{
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard(active);
+    let enumerate = Arc::new(enumerate);
+    let applications = Arc::new(applications);
+    // Each retry launches a fresh ScreenCaptureKit helper. Run independently
+    // of the room worker so joining or reconnecting cannot delay recovery.
+    while !shutdown.requested.load(Ordering::Acquire) {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => return,
+            _ = tokio::time::sleep(interval) => {}
+        }
+        if shutdown.requested.load(Ordering::Acquire) {
+            return;
+        }
+        let list = enumerate.clone();
+        let Ok(sources) = tokio::task::spawn_blocking(move || list()).await else {
+            return;
+        };
+        if sources.is_empty() {
+            continue;
+        }
+        update(&snapshot, |state| {
+            state.sources = sources.into_iter().map(|source| source.info).collect();
+            state.screen_recording_warning = false;
+        });
+        if !shutdown.requested.load(Ordering::Acquire) {
+            let apps = applications.clone();
+            if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || apps()).await {
+                update(&snapshot, |state| state.applications = found);
+            }
+        }
+        return;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_screen_recovery(
+    snapshot: &Arc<Mutex<Snapshot>>,
+    shutdown: &Arc<Shutdown>,
+    active: &Arc<AtomicBool>,
+) {
+    if !active.swap(true, Ordering::AcqRel) {
+        tokio::spawn(recover_screen_sources_with(
+            snapshot.clone(),
+            shutdown.clone(),
+            active.clone(),
+            Duration::from_millis(500),
+            sources::enumerate,
+            audio::applications,
+        ));
+    }
+}
+
 async fn worker(
     mut commands: mpsc::Receiver<QueuedCommand>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -1650,7 +1739,9 @@ async fn worker(
     // encoder sessions. Camera discovery runs when sharing or refreshing cameras.
     #[cfg(windows)]
     let _ = gstreamer::Plugin::load_by_name("mediafoundation");
-    let mut sources = sources::enumerate();
+    let sources = sources::enumerate();
+    #[cfg(target_os = "macos")]
+    let screen_recovery = Arc::new(AtomicBool::new(false));
     let mut cameras: Vec<camera::Device> = Vec::new();
     let mut camera_discovery: Option<JoinHandle<Result<Vec<camera::Device>>>> = None;
     let publish_cameras = |result: Result<Vec<camera::Device>>| {
@@ -1671,23 +1762,24 @@ async fn worker(
         result
     };
     let encoders = crate::encoding::encoders();
-    let applications = audio::applications();
+    let applications =
+        (!cfg!(target_os = "macos") || !sources.is_empty()).then(audio::applications);
     update(&snapshot, |state| {
         state.sources = sources.iter().map(|source| source.info.clone()).collect();
         state.encoders = encoders;
         match applications {
-            Ok(applications) => state.applications = applications,
-            Err(_) => {
+            Some(Ok(applications)) => state.applications = applications,
+            Some(Err(_)) => {
                 state.error =
                     "Audio application discovery is unavailable. Video remains available.".into()
             }
+            None => {}
         }
     });
     #[cfg(target_os = "macos")]
     if sources.is_empty() {
-        update(&snapshot, |state| {
-            state.error = "Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording, then refresh sources.".into()
-        });
+        update(&snapshot, |state| state.screen_recording_warning = true);
+        start_screen_recovery(&snapshot, &shutdown, &screen_recovery);
     }
     let mut session: Option<Session> = None;
     let mut streams = Streams::default();
@@ -1699,7 +1791,7 @@ async fn worker(
     loop {
         let queued = tokio::select! {
             biased;
-            _ = shutdown.wake.notified() => QueuedCommand { command: Command::Shutdown, capture: None, join: None },
+            _ = shutdown.wait() => QueuedCommand { command: Command::Shutdown, capture: None, join: None },
             command = commands.recv() => command.unwrap_or(QueuedCommand { command: Command::Shutdown, capture: None, join: None }),
             _ = tick.tick() => {
                 if camera_discovery.as_ref().is_some_and(JoinHandle::is_finished)
@@ -1756,10 +1848,31 @@ async fn worker(
         };
         let command = queued.command;
         if matches!(command, Command::RefreshSources) {
-            sources = sources::enumerate();
+            #[cfg(target_os = "macos")]
+            if screen_recovery.load(Ordering::Acquire) {
+                continue;
+            }
+            let refreshed = sources::enumerate();
+            let refreshed_apps =
+                (!cfg!(target_os = "macos") || !refreshed.is_empty()).then(audio::applications);
+            let empty = refreshed.is_empty();
             update(&snapshot, |state| {
-                state.sources = sources.iter().map(|source| source.info.clone()).collect()
+                state.sources = refreshed.into_iter().map(|source| source.info).collect();
+                state.encoders = crate::encoding::encoders();
+                if let Some(Ok(applications)) = refreshed_apps {
+                    state.applications = applications;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    state.screen_recording_warning = empty;
+                }
             });
+            #[cfg(target_os = "macos")]
+            if empty {
+                start_screen_recovery(&snapshot, &shutdown, &screen_recovery);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = empty;
             continue;
         }
         if let Command::RefreshCameras { preview_release } = command {
@@ -2055,14 +2168,7 @@ async fn worker(
                     });
                 }
                 Command::RefreshSources => {
-                    sources = sources::enumerate();
-                    update(&snapshot, |state| {
-                        state.sources = sources.iter().map(|source| source.info.clone()).collect();
-                        state.encoders = crate::encoding::encoders();
-                        if let Ok(applications) = audio::applications() {
-                            state.applications = applications;
-                        }
-                    });
+                    unreachable!("Source refresh is handled before room operations")
                 }
                 Command::RefreshCameras { .. } => {
                     unreachable!("Camera discovery is handled before room operations")
@@ -2439,5 +2545,71 @@ mod tests {
         )
         .await;
         assert!(!closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn screen_recovery_clears_warning_and_refreshes_audio_apps() {
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            screen_recording_warning: true,
+            ..Default::default()
+        }));
+        let shutdown = Arc::new(Shutdown::default());
+        let active = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        recover_screen_sources_with(
+            snapshot.clone(),
+            shutdown,
+            active.clone(),
+            Duration::from_millis(5),
+            move || {
+                if counter.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Vec::new()
+                } else {
+                    vec![sources::fixture()]
+                }
+            },
+            || {
+                Ok(vec![audio::Application {
+                    id: "com.example.player".into(),
+                    label: "Player".into(),
+                }])
+            },
+        )
+        .await;
+        let state = snapshot.lock().unwrap();
+        assert!(!state.screen_recording_warning);
+        assert_eq!(state.sources.len(), 1);
+        assert_eq!(state.sources[0].id, "fixture");
+        assert_eq!(state.applications.len(), 1);
+        assert_eq!(state.applications[0].id, "com.example.player");
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn screen_recovery_stops_immediately_on_shutdown() {
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            screen_recording_warning: true,
+            ..Default::default()
+        }));
+        let shutdown = Arc::new(Shutdown::default());
+        let active = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(recover_screen_sources_with(
+            snapshot.clone(),
+            shutdown.clone(),
+            active.clone(),
+            Duration::from_secs(60),
+            Vec::new,
+            || Ok(Vec::new()),
+        ));
+        tokio::task::yield_now().await;
+        shutdown.request();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("Recovery must stop promptly on shutdown")
+            .unwrap();
+        assert!(snapshot.lock().unwrap().screen_recording_warning);
+        assert!(!active.load(Ordering::Acquire));
     }
 }

@@ -16,11 +16,75 @@ struct Item: Encodable {
     let kind: String; let id: UInt32; let label: String; let width: Int; let height: Int; let pid: Int32
 }
 struct Application: Encodable { let id: String; let label: String }
-func birth(_ app: NSRunningApplication) -> UInt64 {
+func processInfo(_ pid: Int32) -> (ppid: Int32, started: UInt64)? {
+    guard pid > 1 else { return nil }
     var info = proc_bsdinfo()
-    let count = proc_pidinfo(app.processIdentifier, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
-    guard count == MemoryLayout<proc_bsdinfo>.size, info.pbi_start_tvsec > 0 else { return 0 }
-    return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+    let count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+    guard count == MemoryLayout<proc_bsdinfo>.size, info.pbi_start_tvsec > 0 else { return nil }
+    return (Int32(info.pbi_ppid), info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+func birth(_ app: NSRunningApplication) -> UInt64 {
+    processInfo(app.processIdentifier)?.started ?? 0
+}
+func isInProcessTree(_ pid: Int32, rootPid: Int32, rootCreated: UInt64) -> Bool {
+    guard pid > 1, rootPid > 1, rootCreated > 0 else { return false }
+    var current = pid
+    var visited = Set<Int32>()
+    for _ in 0..<32 {
+        guard current > 1, visited.insert(current).inserted, let info = processInfo(current) else { return false }
+        if current == rootPid { return info.started == rootCreated }
+        current = info.ppid
+    }
+    return false
+}
+func hasAncestor(_ pid: Int32, in targets: Set<Int32>) -> Bool {
+    guard pid > 1, !targets.isEmpty else { return false }
+    var current = pid
+    var visited = Set<Int32>()
+    for _ in 0..<32 {
+        guard current > 1, visited.insert(current).inserted else { return false }
+        if targets.contains(current) { return true }
+        guard let info = processInfo(current) else { return false }
+        current = info.ppid
+    }
+    return false
+}
+func isProtectedRoot(_ app: SCRunningApplication, exclusions: Set<String>) -> Bool {
+    let bundle = app.bundleIdentifier.lowercased()
+    let name = app.applicationName.lowercased()
+    return bundle.hasPrefix("app.podetelar.")
+        || bundle.contains("discord")
+        || name.contains("discord")
+        || exclusions.contains(app.bundleIdentifier)
+}
+func protectedApps(in content: SCShareableContent, exclusions: Set<String>) -> Set<Int32> {
+    var rootPids = Set<Int32>()
+    for app in content.applications where isProtectedRoot(app, exclusions: exclusions) {
+        rootPids.insert(app.processID)
+    }
+    var protectedPids = rootPids
+    protectedPids.insert(ProcessInfo.processInfo.processIdentifier)
+    protectedPids.insert(getppid())
+    for app in content.applications where hasAncestor(app.processID, in: rootPids) {
+        protectedPids.insert(app.processID)
+    }
+    return protectedPids
+}
+func displayLabel(_ displayID: CGDirectDisplayID, index: Int, width: Int, height: Int) -> String {
+    let key = NSDeviceDescriptionKey("NSScreenNumber")
+    if let screen = NSScreen.screens.first(where: { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == displayID }) {
+        let name = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return "\(name) · \(width)×\(height)" }
+    }
+    return "Monitor \(index + 1) · \(width)×\(height)"
+}
+func windowLabel(_ window: SCWindow) -> String {
+    let appName = (window.owningApplication?.applicationName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !appName.isEmpty && !title.isEmpty && title != appName { return "\(appName) — \(title)" }
+    if !title.isEmpty { return title }
+    if !appName.isEmpty { return appName }
+    return "Window"
 }
 func emit<T: Encodable>(_ value: T) throws { try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(value)) }
 func fail(line: UInt = #line) -> Never {
@@ -30,6 +94,8 @@ func fail(line: UInt = #line) -> Never {
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
     var audioProcesses: [Int32] = []
+    var targetWidth = 0
+    var targetHeight = 0
     let audio: Bool
     init(audio: Bool) { self.audio = audio }
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -49,7 +115,26 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                   let base = CVPixelBufferGetBaseAddress(image) else { fail() }
             let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
             let stride = CVPixelBufferGetBytesPerRow(image)
-            for row in 0..<height { data.append(base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self), count: width * 4) }
+            guard width == targetWidth, height == targetHeight, width * 4 <= stride else { return }
+            let rect = (attachments.first?[.contentRect] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
+            let scale = (attachments.first?[.scaleFactor] as? CGFloat) ?? 1.0
+            let contentWidth = rect.map { min(width, max(0, Int(($0.width * scale).rounded()))) } ?? width
+            let contentHeight = rect.map { min(height, max(0, Int(($0.height * scale).rounded()))) } ?? height
+            if rect?.origin == .zero, contentWidth > 0, contentHeight > 0, (contentWidth < width || contentHeight < height) {
+                let padX = (width - contentWidth) / 2
+                let padY = (height - contentHeight) / 2
+                data = Data(count: width * height * 4)
+                data.withUnsafeMutableBytes { dst in
+                    guard let out = dst.baseAddress else { return }
+                    for row in 0..<contentHeight {
+                        let srcRow = base.advanced(by: row * stride)
+                        let dstRow = out.advanced(by: ((padY + row) * width + padX) * 4)
+                        memcpy(dstRow, srcRow, contentWidth * 4)
+                    }
+                }
+            } else {
+                for row in 0..<height { data.append(base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self), count: width * 4) }
+            }
         } else if type == .audio && audio {
             // ScreenCaptureKit supplies 48 kHz planar Float32. Interleave S16 stereo
             // for the existing transport. Never open a microphone or input device.
@@ -95,30 +180,32 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) -> (SCContentFilter, [Int32]) {
         guard let display = content.displays.first else { fail() }
-        let protected = content.applications.filter { app in
-            app.processID == ProcessInfo.processInfo.processIdentifier || app.processID == getppid() ||
-            app.bundleIdentifier.hasPrefix("app.podetelar.") ||
-            app.bundleIdentifier.lowercased().contains("discord") ||
-            (request.exclusions ?? []).contains(app.bundleIdentifier)
-        }
+        let exclusions = Set(request.exclusions ?? [])
+        let protectedPids = protectedApps(in: content, exclusions: exclusions)
         let chosen: [SCRunningApplication]
         if let id = request.application {
-            chosen = content.applications.filter { $0.bundleIdentifier == id && !protected.contains($0) }
+            chosen = content.applications.filter { $0.bundleIdentifier == id && !protectedPids.contains($0.processID) }
         } else if let pid = request.pid, let created = request.created {
-            guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid && birth($0) == created }),
-                  let selected = content.applications.first(where: { $0.processID == pid }), !protected.contains(selected),
-                  app.bundleIdentifier == selected.bundleIdentifier else { fail() }
-            chosen = [selected]
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  processInfo(pid)?.started == created,
+                  let selected = content.applications.first(where: { $0.processID == pid }), !protectedPids.contains(selected.processID),
+                  (app.bundleIdentifier ?? "") == selected.bundleIdentifier else { fail() }
+            // Include descendant processes (e.g. browser/Electron/game helpers) while
+            // keeping protected descendants out of the mix.
+            chosen = content.applications.filter { candidate in
+                !protectedPids.contains(candidate.processID)
+                    && (candidate.processID == pid || isInProcessTree(candidate.processID, rootPid: pid, rootCreated: created))
+            }
         } else {
             // Positive membership prevents newly launched excluded applications
             // from leaking audio before the next inventory refresh.
-            chosen = content.applications.filter { !protected.contains($0) }
+            chosen = content.applications.filter { !protectedPids.contains($0.processID) }
         }
         return (SCContentFilter(display: display, including: chosen, exceptingWindows: []), chosen.map(\.processID).sorted())
     }
     @MainActor func refreshAudio(_ request: Request) async throws {
         guard audio, let stream else { return }
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let (filter, processes) = audioFilter(request, content)
         if processes != audioProcesses {
             try await stream.updateContentFilter(filter)
@@ -126,24 +213,33 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
     @MainActor func start(_ request: Request) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let filter: SCContentFilter
         if audio {
             (filter, audioProcesses) = audioFilter(request, content)
         } else if request.kind == "window" {
-            guard let window = content.windows.first(where: { $0.windowID == request.id }) else { fail() }
+            guard let window = content.windows.first(where: {
+                $0.windowID == request.id
+                    && (request.pid == nil || $0.owningApplication?.processID == request.pid)
+            }) else { fail() }
             filter = SCContentFilter(desktopIndependentWindow: window)
         } else {
             guard let display = content.displays.first(where: { $0.displayID == request.id }) else { fail() }
             filter = SCContentFilter(display: display, excludingWindows: [])
         }
         let config = SCStreamConfiguration()
-        config.width = audio ? 16 : max(2, min(3840, request.width ?? 1920))
-        config.height = audio ? 16 : max(2, min(2160, request.height ?? 1080))
+        targetWidth = audio ? 16 : max(2, min(3840, request.width ?? 1920))
+        targetHeight = audio ? 16 : max(2, min(2160, request.height ?? 1080))
+        config.width = targetWidth
+        config.height = targetHeight
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(audio ? 1 : max(1, min(120, request.fps ?? 60))))
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 3
         config.showsCursor = !audio
+        if !audio {
+            config.scalesToFit = true
+            config.preservesAspectRatio = true
+        }
         config.capturesAudio = audio
         config.excludesCurrentProcessAudio = true
         config.sampleRate = 48000
@@ -170,22 +266,47 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     let request = try JSONDecoder().decode(Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
     if action == "enumerate" || action == "applications" {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: action == "enumerate")
         if action == "applications" {
-            let apps = content.applications.filter { !$0.bundleIdentifier.isEmpty && !$0.bundleIdentifier.lowercased().contains("discord") && !$0.bundleIdentifier.hasPrefix("app.podetelar.") }
+            let protectedPids = protectedApps(in: content, exclusions: [])
+            let apps = content.applications.filter {
+                !$0.bundleIdentifier.isEmpty && !protectedPids.contains($0.processID)
+            }
             var seen = Set<String>()
             try emit(apps.filter { seen.insert($0.bundleIdentifier).inserted }.map { Application(id: $0.bundleIdentifier, label: $0.applicationName) })
         } else {
-            var items = content.displays.map { display in
+            var items = content.displays.enumerated().map { index, display in
                 let filter = SCContentFilter(display: display, excludingWindows: [])
-                return Item(kind: "monitor", id: display.displayID, label: "Display \(display.displayID)", width: Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale))), height: Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))), pid: 0)
+                let width = Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale)))
+                let height = Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale)))
+                return Item(kind: "monitor", id: display.displayID, label: displayLabel(display.displayID, index: index, width: width, height: height), width: width, height: height, pid: 0)
             }
-            items += content.windows.filter { $0.windowLayer == 0 && $0.owningApplication != nil && $0.frame.width > 1 && $0.frame.height > 1 && !($0.owningApplication?.bundleIdentifier.hasPrefix("app.podetelar.") ?? false) }.map {
-                let filter = SCContentFilter(desktopIndependentWindow: $0)
-                return Item(kind: "window", id: $0.windowID, label: ($0.owningApplication?.applicationName ?? "Window") + " — " + ($0.title ?? ""), width: Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale))), height: Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale))), pid: $0.owningApplication?.processID ?? 0)
+            items += content.windows.compactMap { window -> Item? in
+                guard window.windowLayer == 0,
+                      let owningApp = window.owningApplication,
+                      !owningApp.bundleIdentifier.hasPrefix("app.podetelar.") else { return nil }
+                let filter = SCContentFilter(desktopIndependentWindow: window)
+                let width = Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale)))
+                let height = Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale)))
+                guard width >= 144, height >= 128 else { return nil }
+                return Item(kind: "window", id: window.windowID, label: windowLabel(window), width: width, height: height, pid: owningApp.processID)
             }
             try emit(items)
         }
+    } else if action == "validate" {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let valid: Bool
+        if request.kind == "window", let id = request.id, let pid = request.pid, pid > 0 {
+            valid = content.windows.contains { window in
+                window.windowID == id
+                    && window.owningApplication?.processID == pid
+            }
+        } else if request.kind == "monitor", let id = request.id {
+            valid = content.displays.contains { $0.displayID == id }
+        } else {
+            valid = false
+        }
+        try emit(valid)
     } else if action == "identity" {
         guard let app = NSRunningApplication(processIdentifier: Int32(request.id ?? 0)) else { fail() }
         try emit(birth(app))

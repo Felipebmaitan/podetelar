@@ -24,7 +24,11 @@ this does not establish 4K120 or every M-series chip's performance.
 
 The Finder application launches a native GUI without a terminal. Its media UI
 has a nested application bundle so macOS can identify its window and permissions
-independently of the outer update/link host. Launch Services
+independently of the outer update/link host. Remembered Discord logins are
+stored in an owner-only (`0600`) file under
+`~/Library/Application Support/PodeTelar/credentials/` instead of the legacy
+login Keychain, avoiding repeated password prompts on ad-hoc signed updates.
+Launch Services
 routes `podetelar://` invitations through the app host and the authenticated
 local activation bridge. Screen sharing and screen subscriptions use explicit
 controls. Live cameras are subscribed automatically when the hardware and watching

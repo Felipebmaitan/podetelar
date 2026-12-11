@@ -88,7 +88,7 @@ impl Client {
             let Ok(runtime)=tokio::runtime::Builder::new_current_thread().enable_all().build()else{return;};
             runtime.block_on(async move{
                 let Ok(http)=Http::builder().user_agent(USER_AGENT).redirect(Policy::none()).timeout(Duration::from_secs(8)).build()else{return;};
-                let mut server=server;let mut credential=match load(&server){Ok(value)=>value,Err(_)=>{set_error(&shared,"Could not read remembered Discord login from OS credential storage.");None}};let mut pending:Option<(String,String,Instant,u64)>=None;let mut next=Instant::now();
+                let mut server=server;let mut credential=match load(&server){Ok(value)=>value,Err(_)=>{set_error(&shared,"Could not read remembered Discord login from local credential storage.");None}};let mut pending:Option<(String,String,Instant,u64)>=None;let mut next=Instant::now();
                 let mut next_config = Instant::now();
                 while !stopped.load(Ordering::Acquire){
                     if let Ok(command)=rx.try_recv(){
@@ -133,7 +133,7 @@ impl Client {
                                 next=Instant::now();
                             }
                             Command::SignOut=>{
-                                pending=None;let mut warning=None;if let Some(c)=credential.take(){let revoked=c.authorize(http.post(format!("{}/api/auth/logout",c.server))).header("Origin",&c.server).send().await.is_ok_and(|response|response.status().is_success());let removed=remove(&c.server).is_ok();if !revoked||!removed{warning=Some("Discord sign-out could not be fully confirmed. Check server access and OS credential storage.");}}
+                                pending=None;let mut warning=None;if let Some(c)=credential.take(){let revoked=c.authorize(http.post(format!("{}/api/auth/logout",c.server))).header("Origin",&c.server).send().await.is_ok_and(|response|response.status().is_success());let removed=remove(&c.server).is_ok();if !revoked||!removed{warning=Some("Discord sign-out could not be fully confirmed. Check server access and local credential storage.");}}
                                 update(&shared,|s|{s.account=None;s.credential=None;s.busy=false;s.error.clear();});
                                 if let Some(warning)=warning{set_error(&shared,warning);}
                             }
@@ -153,7 +153,7 @@ impl Client {
                                                 return false;
                                             }
                                             if save(&issued_credential).is_err() {
-                                                state.error = "Discord connected for this run, but the OS could not remember the login.".into();
+                                                state.error = "Discord connected for this run, but the remembered login could not be saved locally.".into();
                                             }
                                             state.account = Some(issued.account);
                                             state.credential = Some(issued_credential.clone());
@@ -274,6 +274,7 @@ fn valid_token(token: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
+#[cfg(windows)]
 fn entry(server: &str) -> Result<keyring::Entry> {
     ensure!(
         crate::admission::valid_server(server),
@@ -282,6 +283,7 @@ fn entry(server: &str) -> Result<keyring::Entry> {
     keyring::Entry::new("PodeTelar Discord v1", server)
         .map_err(|_| anyhow::anyhow!("OS credential storage unavailable."))
 }
+#[cfg(windows)]
 fn load(server: &str) -> Result<Option<Credential>> {
     match entry(server)?.get_password() {
         Ok(token) => {
@@ -295,16 +297,226 @@ fn load(server: &str) -> Result<Option<Credential>> {
         Err(_) => anyhow::bail!("Could not read remembered Discord login."),
     }
 }
+#[cfg(windows)]
 fn save(credential: &Credential) -> Result<()> {
+    ensure!(valid_token(&credential.token), "Invalid remembered login.");
     entry(&credential.server)?
         .set_password(&credential.token)
         .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))
 }
+#[cfg(windows)]
 fn remove(server: &str) -> Result<()> {
     match entry(server)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => anyhow::bail!("Could not clear remembered Discord login."),
     }
+}
+
+#[cfg(unix)]
+mod unix_store {
+    use super::{Credential, valid_token};
+    use anyhow::{Context, Result, ensure};
+    use std::{
+        collections::BTreeMap,
+        fs::{DirBuilder, File, Permissions},
+        io::{ErrorKind, Read, Write},
+        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        path::{Path, PathBuf},
+    };
+
+    const CREDENTIALS_FILE: &str = "discord-login.json";
+    const MAX_CREDENTIALS_BYTES: u64 = 65536;
+
+    fn credentials_dir() -> Result<PathBuf> {
+        crate::settings::app_dir()
+            .map(|dir| dir.join("credentials"))
+            .context("Local credential storage unavailable.")
+    }
+
+    fn ensure_private_dir(dir: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => ensure!(
+                meta.file_type().is_dir(),
+                "Local credential storage directory is invalid."
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(dir)?;
+                        ensure!(
+                            meta.file_type().is_dir(),
+                            "Local credential storage directory is invalid."
+                        );
+                    }
+                    Err(_) => anyhow::bail!("Could not create local credential storage."),
+                }
+            }
+            Err(_) => anyhow::bail!("Could not access local credential storage."),
+        }
+        std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+            .map_err(|_| anyhow::anyhow!("Could not secure local credential storage."))?;
+        Ok(())
+    }
+
+    fn read_store(dir: &Path) -> Result<Option<BTreeMap<String, String>>> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => ensure!(
+                meta.file_type().is_dir(),
+                "Local credential storage directory is invalid."
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => anyhow::bail!("Could not access local credential storage."),
+        }
+        let path = dir.join(CREDENTIALS_FILE);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => anyhow::bail!("Could not read remembered Discord login."),
+        };
+        ensure!(
+            meta.file_type().is_file(),
+            "Remembered Discord login file is invalid."
+        );
+        ensure!(
+            meta.len() <= MAX_CREDENTIALS_BYTES,
+            "Remembered Discord login file is too large."
+        );
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "Remembered Discord login file permissions are too broad."
+        );
+        let file = File::open(&path)
+            .map_err(|_| anyhow::anyhow!("Could not read remembered Discord login."))?;
+        let opened = file
+            .metadata()
+            .map_err(|_| anyhow::anyhow!("Could not inspect remembered Discord login."))?;
+        ensure!(
+            opened.file_type().is_file()
+                && opened.dev() == meta.dev()
+                && opened.ino() == meta.ino()
+                && opened.permissions().mode() & 0o077 == 0
+                && opened.len() <= MAX_CREDENTIALS_BYTES,
+            "Remembered Discord login file changed unexpectedly."
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_CREDENTIALS_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("Could not read remembered Discord login."))?;
+        ensure!(
+            bytes.len() <= MAX_CREDENTIALS_BYTES as usize,
+            "Remembered Discord login file is too large."
+        );
+        let map: BTreeMap<String, String> = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid remembered Discord login file."))?;
+        Ok(Some(map))
+    }
+
+    fn write_store(dir: &Path, map: &BTreeMap<String, String>) -> Result<()> {
+        ensure_private_dir(dir)?;
+        let bytes = serde_json::to_vec(map)
+            .map_err(|_| anyhow::anyhow!("Could not encode remembered Discord login."))?;
+        ensure!(
+            bytes.len() <= MAX_CREDENTIALS_BYTES as usize,
+            "Remembered Discord login file is too large."
+        );
+        let mut file = tempfile::Builder::new()
+            .prefix(".discord-login-")
+            .tempfile_in(dir)
+            .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))?;
+        file.as_file()
+            .set_permissions(Permissions::from_mode(0o600))
+            .map_err(|_| anyhow::anyhow!("Could not secure remembered Discord login."))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))?;
+        file.persist(dir.join(CREDENTIALS_FILE))
+            .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))?;
+        Ok(())
+    }
+
+    pub(super) fn load_in(dir: &Path, server: &str) -> Result<Option<Credential>> {
+        ensure!(
+            crate::admission::valid_server(server),
+            "Invalid login server."
+        );
+        let Some(map) = read_store(dir)? else {
+            return Ok(None);
+        };
+        let Some(token) = map.get(server) else {
+            return Ok(None);
+        };
+        ensure!(valid_token(token), "Invalid remembered login.");
+        Ok(Some(Credential {
+            server: server.into(),
+            token: token.clone(),
+        }))
+    }
+
+    pub(super) fn save_in(dir: &Path, credential: &Credential) -> Result<()> {
+        ensure!(
+            crate::admission::valid_server(&credential.server),
+            "Invalid login server."
+        );
+        ensure!(valid_token(&credential.token), "Invalid remembered login.");
+        ensure_private_dir(dir)?;
+        let mut map = read_store(dir).ok().flatten().unwrap_or_default();
+        map.retain(|server, token| crate::admission::valid_server(server) && valid_token(token));
+        map.insert(credential.server.clone(), credential.token.clone());
+        write_store(dir, &map)
+    }
+
+    pub(super) fn remove_in(dir: &Path, server: &str) -> Result<()> {
+        ensure!(
+            crate::admission::valid_server(server),
+            "Invalid login server."
+        );
+        let Some(mut map) = read_store(dir)? else {
+            return Ok(());
+        };
+        map.remove(server);
+        if map.is_empty() {
+            match std::fs::remove_file(dir.join(CREDENTIALS_FILE)) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                Err(_) => anyhow::bail!("Could not clear remembered Discord login."),
+            }
+        } else {
+            write_store(dir, &map)
+        }
+    }
+
+    pub(super) fn load(server: &str) -> Result<Option<Credential>> {
+        load_in(&credentials_dir()?, server)
+    }
+
+    pub(super) fn save(credential: &Credential) -> Result<()> {
+        save_in(&credentials_dir()?, credential)
+    }
+
+    pub(super) fn remove(server: &str) -> Result<()> {
+        remove_in(&credentials_dir()?, server)
+    }
+}
+
+#[cfg(unix)]
+use unix_store::{load, remove, save};
+
+#[cfg(not(any(windows, unix)))]
+fn load(_server: &str) -> Result<Option<Credential>> {
+    anyhow::bail!("Local credential storage unavailable.")
+}
+#[cfg(not(any(windows, unix)))]
+fn save(_credential: &Credential) -> Result<()> {
+    anyhow::bail!("Local credential storage unavailable.")
+}
+#[cfg(not(any(windows, unix)))]
+fn remove(_server: &str) -> Result<()> {
+    anyhow::bail!("Local credential storage unavailable.")
 }
 async fn checked(mut response: reqwest::Response) -> Result<Vec<u8>> {
     ensure!(response.status().is_success(), "Account request denied.");
@@ -359,5 +571,118 @@ mod tests {
         assert!(result.is_ok());
         assert!(removed.is_ok());
         assert!(load(&server).unwrap().is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_private_file_store_is_scoped_restricted_and_removable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("credentials");
+        let server_one = "https://one.example";
+        let server_two = "https://two.example";
+        let cred_one = Credential {
+            server: server_one.into(),
+            token: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(rand::random::<[u8; 32]>()),
+        };
+        let cred_two = Credential {
+            server: server_two.into(),
+            token: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(rand::random::<[u8; 32]>()),
+        };
+
+        assert!(unix_store::load_in(&dir, server_one).unwrap().is_none());
+        unix_store::save_in(&dir, &cred_one).unwrap();
+        unix_store::save_in(&dir, &cred_two).unwrap();
+
+        let dir_mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file = dir.join("discord-login.json");
+        let file_mode = std::fs::symlink_metadata(&file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        let restored_one = unix_store::load_in(&dir, server_one).unwrap().unwrap();
+        let restored_two = unix_store::load_in(&dir, server_two).unwrap().unwrap();
+        assert_eq!(
+            restored_one.for_server(server_one),
+            cred_one.for_server(server_one)
+        );
+        assert_eq!(
+            restored_two.for_server(server_two),
+            cred_two.for_server(server_two)
+        );
+        assert!(
+            unix_store::load_in(&dir, "https://other.example")
+                .unwrap()
+                .is_none()
+        );
+
+        unix_store::remove_in(&dir, server_one).unwrap();
+        assert!(unix_store::load_in(&dir, server_one).unwrap().is_none());
+        assert_eq!(
+            unix_store::load_in(&dir, server_two)
+                .unwrap()
+                .unwrap()
+                .for_server(server_two),
+            cred_two.for_server(server_two)
+        );
+        unix_store::remove_in(&dir, server_two).unwrap();
+        assert!(!file.exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_private_file_store_rejects_broad_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("credentials");
+        let server = "https://one.example";
+        let credential = Credential {
+            server: server.into(),
+            token: "a".repeat(43),
+        };
+        unix_store::save_in(&dir, &credential).unwrap();
+        let file = dir.join("discord-login.json");
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(unix_store::load_in(&dir, server).is_err());
+
+        let target = root.path().join("outside.json");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert!(unix_store::load_in(&dir, server).is_err());
+
+        // Saving atomically replaces the symlink without modifying its target.
+        unix_store::save_in(&dir, &credential).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(&file)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            unix_store::load_in(&dir, server)
+                .unwrap()
+                .unwrap()
+                .for_server(server),
+            Some(credential.token.as_str())
+        );
+
+        // A symlinked credentials directory is rejected on both read and write.
+        let link_dir = root.path().join("link-credentials");
+        std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+        assert!(unix_store::load_in(&link_dir, server).is_err());
+        assert!(unix_store::save_in(&link_dir, &credential).is_err());
     }
 }

@@ -41,10 +41,13 @@ Startup offers Discord sign-in alongside guest invitation entry. It defaults to
 `https://stream.maitan.me`; settings can select another trusted HTTPS backend
 (loopback HTTP is allowed for development). The native worker opens the system
 browser and polls with a random native-held proof. Only the PodeTelar credential
-is remembered in Windows Credential Manager or macOS Keychain. The backend origin
+is remembered locally: Windows Credential Manager on Windows, and an owner-only
+(`0600`) file inside `~/Library/Application Support/PodeTelar/credentials/` on
+macOS (avoiding repeated legacy Keychain prompts across ad-hoc signed updates).
+The backend origin
 preference contains no token. Invitations to another backend use a guest identity
 and never receive that credential. Disconnect revokes the current server login
-and removes the OS entry, reporting storage/network failures.
+and removes the stored entry, reporting storage/network failures.
 
 User settings includes the room profile, Discord account, and automatic joining
 on one page.
@@ -57,7 +60,8 @@ The dashboard can force a room-profile refresh and hide Discord avatars as well
 as manage logins and accounts. Discord avatars use fixed CDN paths, bounded
 download size and concurrency, and an expiring memory cache.
 
-Windows OS credential round-trip tests exercise actual credential storage.
-Synthetic API tests verify guild nickname selection, read-only identity and avatar
-moderation. Live Discord consent, bot member permissions and macOS Keychain still
-require platform checks.
+Windows OS credential round-trip tests exercise actual credential storage, and
+Unix/macOS tests verify private `0600` file storage, permissions, and symlink
+rejection. Synthetic API tests verify guild nickname selection, read-only
+identity and avatar moderation. Live Discord consent and bot member permissions
+still require platform checks.

@@ -242,8 +242,7 @@ fn default_route() -> Result<Option<String>> {
 }
 #[cfg(target_os = "macos")]
 fn default_route() -> Result<Option<String>> {
-    let uid: String = crate::macos::query("output", serde_json::json!({"action":"output"}))?;
-    Ok((!uid.is_empty()).then(|| format!("default:{uid}")))
+    Ok(crate::macos::default_output_uid()?.map(|uid| format!("default:{uid}")))
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 fn default_route() -> Result<Option<String>> {

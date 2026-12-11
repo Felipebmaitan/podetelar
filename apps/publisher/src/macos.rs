@@ -27,17 +27,205 @@ pub fn request_capture_permission() {
     }
 }
 
-fn helper() -> Result<std::path::PathBuf> {
-    let exe = std::env::current_exe()?;
+fn same_file(left: &std::path::Path, right: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if left == right {
+        return true;
+    }
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+fn resolve_helper(exe: &std::path::Path, dev_fallback: &std::path::Path) -> std::path::PathBuf {
     if let Some(helper) = exe
         .ancestors()
+        .filter(|path| path.file_name().is_some_and(|name| name == "Contents"))
         .map(|path| path.join("MacOS/PodeTelar"))
-        .find(|path| path.is_file())
+        .find(|path| path.is_file() && !same_file(path, exe))
     {
-        return Ok(helper);
+        return helper;
     }
-    Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/macos/PodeTelar.app/Contents/MacOS/PodeTelar"))
+    dev_fallback.to_path_buf()
+}
+
+fn helper() -> Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let fallback = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local/macos/PodeTelar.app/Contents/MacOS/PodeTelar");
+    Ok(resolve_helper(&exe, &fallback))
+}
+
+pub fn default_output_uid() -> Result<Option<String>> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    const AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const AUDIO_OBJECT_UNKNOWN: u32 = 0;
+    const AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
+    const AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    const AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const AUDIO_DEVICE_PROPERTY_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFStringGetLength(the_string: *const c_void) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+    }
+
+    struct CfRef(*const c_void);
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    let mut address = AudioObjectPropertyAddress {
+        selector: AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+        scope: AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        element: AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut device = AUDIO_OBJECT_UNKNOWN;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            AUDIO_OBJECT_SYSTEM_OBJECT,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&mut device as *mut u32).cast(),
+        )
+    };
+    ensure!(status == 0, "CoreAudio default output query failed.");
+    if device == AUDIO_OBJECT_UNKNOWN {
+        return Ok(None);
+    }
+
+    address.selector = AUDIO_DEVICE_PROPERTY_DEVICE_UID;
+    let mut uid_ptr: *const c_void = std::ptr::null();
+    size = std::mem::size_of::<*const c_void>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&mut uid_ptr as *mut *const c_void).cast(),
+        )
+    };
+    ensure!(
+        status == 0 && !uid_ptr.is_null(),
+        "CoreAudio output device UID unavailable."
+    );
+    let _guard = CfRef(uid_ptr);
+
+    let length = unsafe { CFStringGetLength(uid_ptr) };
+    ensure!(length >= 0, "Invalid CoreAudio output device UID.");
+    if length == 0 {
+        return Ok(None);
+    }
+    let max_size = unsafe { CFStringGetMaximumSizeForEncoding(length, CF_STRING_ENCODING_UTF8) };
+    ensure!(
+        max_size > 0 && max_size <= 4096,
+        "CoreAudio output device UID is too large."
+    );
+    let mut buffer = vec![0 as c_char; max_size as usize + 1];
+    let ok = unsafe {
+        CFStringGetCString(
+            uid_ptr,
+            buffer.as_mut_ptr(),
+            buffer.len() as isize,
+            CF_STRING_ENCODING_UTF8,
+        )
+    };
+    ensure!(ok != 0, "Could not decode CoreAudio output device UID.");
+    let uid = unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_str()
+        .context("Invalid UTF-8 in CoreAudio output device UID.")?
+        .to_owned();
+    Ok((!uid.is_empty()).then_some(uid))
+}
+
+struct BoundedProbe {
+    requests: std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<Result<Option<String>>>>,
+}
+
+impl BoundedProbe {
+    fn new(name: &str, query: fn() -> Result<Option<String>>) -> Self {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<Result<Option<String>>>>(0);
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                while let Ok(reply) = rx.recv() {
+                    let _ = reply.send(query());
+                }
+            });
+        Self { requests: tx }
+    }
+
+    fn query(&self, timeout: std::time::Duration) -> Result<Option<String>> {
+        use std::sync::mpsc::{TrySendError, sync_channel};
+        let deadline = std::time::Instant::now() + timeout;
+        let (reply_tx, reply_rx) = sync_channel(1);
+        loop {
+            match self.requests.try_send(reply_tx.clone()) {
+                Ok(()) => break,
+                Err(TrySendError::Full(_)) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        anyhow::bail!("CoreAudio default output query timed out.");
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    anyhow::bail!("CoreAudio route probe unavailable.");
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        reply_rx
+            .recv_timeout(remaining)
+            .map_err(|_| anyhow::anyhow!("CoreAudio default output query timed out."))?
+    }
+}
+
+pub fn default_output_uid_within(timeout: std::time::Duration) -> Result<Option<String>> {
+    static PROBE: std::sync::OnceLock<BoundedProbe> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| BoundedProbe::new("podetelar-coreaudio-route", default_output_uid))
+        .query(timeout)
 }
 fn spawn(action: &str, request: &Value) -> Result<Child> {
     let mut child = Command::new(helper()?)
@@ -282,5 +470,75 @@ pub fn input(source: &Source) -> Result<gst::Element> {
         Ok(gst::ElementFactory::make("appsrc")
             .name("capture")
             .build()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_helper_selects_outer_bundle_helper_instead_of_self() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("PodeTelar.app/Contents/MacOS/PodeTelar");
+        let inner = dir
+            .path()
+            .join("PodeTelar.app/Contents/Helpers/PodeTelar.app/Contents/MacOS/PodeTelar");
+        let fallback = dir.path().join("fallback/PodeTelar");
+        std::fs::create_dir_all(outer.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        std::fs::write(&outer, b"outer").unwrap();
+        std::fs::write(&inner, b"inner").unwrap();
+
+        assert_eq!(resolve_helper(&inner, &fallback), outer);
+
+        let link = dir.path().join("PodeTelar-link.app");
+        std::os::unix::fs::symlink(dir.path().join("PodeTelar.app"), &link).unwrap();
+        let linked_inner = link.join("Contents/Helpers/PodeTelar.app/Contents/MacOS/PodeTelar");
+        assert!(same_file(&resolve_helper(&linked_inner, &fallback), &outer));
+    }
+
+    #[test]
+    fn resolve_helper_uses_fallback_outside_app_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("target/release/podetelar-publisher");
+        let fallback = dir
+            .path()
+            .join(".local/macos/PodeTelar.app/Contents/MacOS/PodeTelar");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"dev").unwrap();
+
+        assert_eq!(resolve_helper(&exe, &fallback), fallback);
+    }
+
+    #[test]
+    fn default_output_uid_queries_coreaudio_cleanly() {
+        let uid = default_output_uid_within(std::time::Duration::from_secs(2)).unwrap();
+        if let Some(uid) = uid {
+            assert!(!uid.is_empty());
+        }
+    }
+
+    #[test]
+    fn bounded_probe_times_out_when_query_stalls() {
+        fn stalled() -> Result<Option<String>> {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            Ok(Some("late".into()))
+        }
+        let probe = BoundedProbe::new("podetelar-coreaudio-timeout-test", stalled);
+        let started = std::time::Instant::now();
+        assert!(probe.query(std::time::Duration::from_millis(40)).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        // A second caller while the first is still stalled also bounds its wait.
+        assert!(probe.query(std::time::Duration::from_millis(20)).is_err());
+        // Once the stalled call completes, the single worker recovers.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            probe
+                .query(std::time::Duration::from_secs(1))
+                .unwrap()
+                .as_deref(),
+            Some("late")
+        );
     }
 }

@@ -275,6 +275,44 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 #[cfg(windows)]
+struct CredentialLock(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl CredentialLock {
+    fn acquire(server: &str) -> Result<Self> {
+        use windows::{
+            Win32::{
+                Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
+                System::Threading::{CreateMutexW, WaitForSingleObject},
+            },
+            core::HSTRING,
+        };
+        let name = HSTRING::from(format!(
+            "Local\\PodeTelarDiscordCredentialV1-{:x}",
+            Sha256::digest(server.as_bytes())
+        ));
+        let handle = unsafe { CreateMutexW(None, false, &name) }
+            .map_err(|_| anyhow::anyhow!("Could not lock OS credential storage."))?;
+        let wait = unsafe { WaitForSingleObject(handle, 5_000) };
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            anyhow::bail!("Timed out waiting for OS credential storage.");
+        }
+        Ok(Self(handle))
+    }
+}
+#[cfg(windows)]
+impl Drop for CredentialLock {
+    fn drop(&mut self) {
+        use windows::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+#[cfg(windows)]
 fn entry(server: &str) -> Result<keyring::Entry> {
     ensure!(
         crate::admission::valid_server(server),
@@ -300,13 +338,17 @@ fn load(server: &str) -> Result<Option<Credential>> {
 #[cfg(windows)]
 fn save(credential: &Credential) -> Result<()> {
     ensure!(valid_token(&credential.token), "Invalid remembered login.");
-    entry(&credential.server)?
+    let entry = entry(&credential.server)?;
+    let _lock = CredentialLock::acquire(&credential.server)?;
+    entry
         .set_password(&credential.token)
         .map_err(|_| anyhow::anyhow!("Could not remember Discord login."))
 }
 #[cfg(windows)]
 fn remove(credential: &Credential) -> Result<()> {
+    ensure!(valid_token(&credential.token), "Invalid remembered login.");
     let entry = entry(&credential.server)?;
+    let _lock = CredentialLock::acquire(&credential.server)?;
     match entry.get_password() {
         Ok(current) if current != credential.token => Ok(()),
         Ok(_) => match entry.delete_credential() {

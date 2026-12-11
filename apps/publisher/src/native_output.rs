@@ -2,7 +2,10 @@
 use anyhow::{Result, ensure};
 use livekit::{prelude::RemoteAudioTrack, rtc_engine::lk_runtime::LkRuntime};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use webrtc_sys::audio_device_controller::{
@@ -15,6 +18,7 @@ use webrtc_sys::audio_device_controller::{
 mod windows_output;
 
 struct Device {
+    instance_id: u64,
     controller: SharedPtr<AudioDeviceController>,
     users: usize,
     acquired: bool,
@@ -37,11 +41,12 @@ struct Device {
     _runtime: Arc<LkRuntime>,
 }
 static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
+static NEXT_DEVICE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 enum RefreshPlan {
     Cached(bool),
-    Apply(u64, Result<Option<String>>),
-    QueryDefault(u64),
+    Apply(u64, u64, Result<Option<String>>),
+    QueryDefault(u64, u64),
 }
 
 impl Device {
@@ -86,13 +91,17 @@ impl Device {
         if self.held_until.is_some_and(|until| now < until) {
             self.next_check = now + Duration::from_millis(500);
             self.refresh_generation = self.refresh_generation.wrapping_add(1);
-            return RefreshPlan::Apply(self.refresh_generation, Ok(None));
+            return RefreshPlan::Apply(self.instance_id, self.refresh_generation, Ok(None));
         }
         if let Some((route, until)) = &self.test_route {
             if now < *until {
                 self.next_check = now + Duration::from_millis(500);
                 self.refresh_generation = self.refresh_generation.wrapping_add(1);
-                return RefreshPlan::Apply(self.refresh_generation, Ok(Some(route.clone())));
+                return RefreshPlan::Apply(
+                    self.instance_id,
+                    self.refresh_generation,
+                    Ok(Some(route.clone())),
+                );
             }
             self.test_route = None;
         }
@@ -103,15 +112,19 @@ impl Device {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         let generation = self.refresh_generation;
         self.query_in_flight = Some(generation);
-        RefreshPlan::QueryDefault(generation)
+        RefreshPlan::QueryDefault(self.instance_id, generation)
     }
 
     fn apply_refresh(
         &mut self,
         now: Instant,
+        instance_id: u64,
         generation: u64,
         route: Result<Option<String>>,
     ) -> bool {
+        if self.instance_id != instance_id {
+            return self.rendering;
+        }
         if self.query_in_flight == Some(generation) {
             self.query_in_flight = None;
         }
@@ -301,6 +314,7 @@ pub fn audit() -> serde_json::Value {
 }
 
 struct QueryGuard {
+    instance_id: u64,
     generation: u64,
     armed: bool,
 }
@@ -309,6 +323,7 @@ impl Drop for QueryGuard {
         if self.armed
             && let Ok(mut slot) = DEVICE.lock()
             && let Some(device) = slot.as_mut()
+            && device.instance_id == self.instance_id
             && device.query_in_flight == Some(self.generation)
         {
             device.query_in_flight = None;
@@ -326,15 +341,18 @@ fn refresh_device() -> Result<bool> {
         };
         device.plan_refresh(Instant::now())
     };
-    let (generation, route, mut guard) = match plan {
+    let (instance_id, generation, route, mut guard) = match plan {
         RefreshPlan::Cached(rendering) => return Ok(rendering),
-        RefreshPlan::Apply(generation, route) => (generation, route, None),
-        RefreshPlan::QueryDefault(generation) => {
+        RefreshPlan::Apply(instance_id, generation, route) => {
+            (instance_id, generation, route, None)
+        }
+        RefreshPlan::QueryDefault(instance_id, generation) => {
             let guard = QueryGuard {
+                instance_id,
                 generation,
                 armed: true,
             };
-            (generation, default_route(), Some(guard))
+            (instance_id, generation, default_route(), Some(guard))
         }
     };
     let mut slot = DEVICE
@@ -342,7 +360,7 @@ fn refresh_device() -> Result<bool> {
         .map_err(|_| anyhow::anyhow!("Audio device lock failed."))?;
     let rendering = slot
         .as_mut()
-        .is_some_and(|device| device.apply_refresh(Instant::now(), generation, route));
+        .is_some_and(|device| device.apply_refresh(Instant::now(), instance_id, generation, route));
     if let Some(guard) = guard.as_mut() {
         guard.armed = false;
     }
@@ -369,6 +387,7 @@ impl Lease {
                 controller.set_adm_recording_enabled(false);
                 let now = Instant::now();
                 *slot = Some(Device {
+                    instance_id: NEXT_DEVICE_INSTANCE.fetch_add(1, Ordering::Relaxed),
                     controller,
                     users: 1,
                     acquired: false,
@@ -511,7 +530,7 @@ pub fn qualification_fail_platform_start() -> bool {
         if should_refresh {
             let _ = refresh_device();
         }
-        return true;
+        true
     }
     #[cfg(not(windows))]
     false

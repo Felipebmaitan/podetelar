@@ -148,16 +148,9 @@ impl Client {
                                     #[derive(Deserialize)]struct Issued{token:String,account:Account}
                                     if let Ok(bytes)=checked(response).await&&let Ok(issued)=serde_json::from_slice::<Issued>(&bytes)&&valid_token(&issued.token){
                                         let issued_credential = Credential { server: server.clone(), token: issued.token };
-                                        let active = shared.lock().is_ok_and(|state| {
-                                            state.attempt_generation == *generation && !stopped.load(Ordering::Acquire)
-                                        });
-                                        let saved = if active { Some(save(&issued_credential)) } else { None };
-                                        let committed = active && shared.lock().is_ok_and(|mut state| {
+                                        let committed = shared.lock().is_ok_and(|mut state| {
                                             if state.attempt_generation != *generation || stopped.load(Ordering::Acquire) {
                                                 return false;
-                                            }
-                                            if saved.as_ref().is_some_and(Result::is_err) {
-                                                state.error = "Discord connected for this run, but the remembered login could not be saved locally.".into();
                                             }
                                             state.account = Some(issued.account);
                                             state.credential = Some(issued_credential.clone());
@@ -166,11 +159,15 @@ impl Client {
                                         });
                                         pending = None;
                                         if committed {
-                                            credential = Some(issued_credential);
-                                        } else {
-                                            if saved.is_some_and(|result| result.is_ok()) {
-                                                let _ = remove(&issued_credential);
+                                            credential = Some(issued_credential.clone());
+                                            if save(&issued_credential).is_err() {
+                                                update(&shared, |state| {
+                                                    if state.credential.as_ref().is_some_and(|c| c.for_server(&issued_credential.server) == Some(issued_credential.token.as_str())) {
+                                                        state.error = "Discord connected for this run, but the remembered login could not be saved locally.".into();
+                                                    }
+                                                });
                                             }
+                                        } else {
                                             let _ = issued_credential
                                                 .authorize(http.post(format!("{server}/api/auth/logout")))
                                                 .header("Origin", &server)
@@ -299,6 +296,7 @@ impl CredentialLock {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .map_err(|_| anyhow::anyhow!("Could not open OS credential lock."))?;
         let deadline = Instant::now() + Duration::from_secs(5);

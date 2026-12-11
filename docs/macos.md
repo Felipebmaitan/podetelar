@@ -39,10 +39,13 @@ Allow camera access when macOS asks. If you previously denied it, enable
 PodeTelar under **System Settings → Privacy & Security → Camera**, then try
 again. Camera sharing sends video only. Live cameras are subscribed
 automatically when the hardware and watching allowance permit. Grant Screen & System Audio Recording permission
-to PodeTelar when macOS requests it; the source list and recording warning clear
-automatically once permission becomes active. Resizing a shared window,
-minimizing it, or switching Spaces keeps the share alive while fitting resized
-frames into the negotiated stream. Capture never opens a
+to PodeTelar when macOS requests it; the source list repopulates and the
+recording warning clears automatically once discovery succeeds. Resizing a
+shared window, minimizing it, switching Spaces, or entering fullscreen
+transitions that preserve the window ID keeps the share alive while fitting
+resized frames into the negotiated stream (apps that replace the window with a
+separate fullscreen presentation window, such as Keynote or PowerPoint, are not
+followed automatically). Capture never opens a
 microphone. Desktop audio excludes PodeTelar, Discord, and their child
 processes; application/window audio uses ScreenCaptureKit filters and includes
 descendant processes of the shared window. Exclusion, actual output and physical A/V timing

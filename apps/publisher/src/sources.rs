@@ -47,6 +47,33 @@ pub mod camera;
 #[path = "sources/windows.rs"]
 mod windows;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Validation {
+    Valid,
+    Missing,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    TransientError,
+}
+
+pub enum Discovery {
+    Available(Vec<Source>),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    PermissionDenied,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Unavailable,
+}
+
+pub fn discover() -> Discovery {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::discover()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Discovery::Available(enumerate())
+    }
+}
+
 pub fn enumerate() -> Vec<Source> {
     #[cfg(windows)]
     {
@@ -72,17 +99,29 @@ pub fn enumerate() -> Vec<Source> {
 }
 
 pub fn validate(source: &Source) -> bool {
+    validate_live(source) == Validation::Valid
+}
+
+pub fn validate_live(source: &Source) -> Validation {
     #[cfg(windows)]
     {
-        windows::validate(source)
+        if windows::validate(source) {
+            Validation::Valid
+        } else {
+            Validation::Missing
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos::validate(source)
+        crate::macos::validate_status(source)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        matches!(source.target, Target::Pattern)
+        if matches!(source.target, Target::Pattern) {
+            Validation::Valid
+        } else {
+            Validation::Missing
+        }
     }
 }
 

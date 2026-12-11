@@ -66,7 +66,10 @@ pub fn applications() -> Result<Vec<Application>> {
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos::query("applications", serde_json::json!({"action":"applications"}))
+        crate::macos::query(
+            "applications",
+            serde_json::json!({"action":"applications","ownerPid":std::process::id()}),
+        )
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -157,7 +160,11 @@ impl Pipeline {
             !stop.load(Ordering::Acquire),
             "Audio capture was cancelled."
         );
-        let mut request = serde_json::json!({"action":"audio","exclusions":exclusions});
+        let mut request = serde_json::json!({
+            "action": "audio",
+            "exclusions": exclusions,
+            "ownerPid": std::process::id(),
+        });
         match choice {
             Choice::Off => bail!("Choose an application audio mode first."),
             Choice::Desktop => {}
@@ -485,15 +492,30 @@ pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
             }
             #[cfg(target_os = "macos")]
             {
-                let created = crate::macos::query(
+                #[derive(serde::Deserialize)]
+                struct WindowIdentity {
+                    created: u64,
+                    protected: bool,
+                }
+                let identity: WindowIdentity = crate::macos::query(
                     "identity",
-                    serde_json::json!({"action":"identity","id":pid}),
+                    serde_json::json!({
+                        "action": "identity",
+                        "id": pid,
+                        "ownerPid": std::process::id(),
+                    }),
                 )?;
+                if identity.protected {
+                    return Ok(Choice::Off);
+                }
                 ensure!(
-                    created != 0,
+                    identity.created != 0,
                     "Cannot safely identify this window audio process."
                 );
-                Ok(Choice::Window(ProcessIdentity { pid, created }))
+                Ok(Choice::Window(ProcessIdentity {
+                    pid,
+                    created: identity.created,
+                }))
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             {

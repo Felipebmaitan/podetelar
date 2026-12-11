@@ -13,15 +13,22 @@ use std::{
 };
 pub(crate) use titlebar::Titlebar;
 
-pub fn request_capture_permission() {
+pub fn has_capture_permission() -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn request_capture_permission() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
         fn CGRequestScreenCaptureAccess() -> bool;
     }
     // The GUI, rather than an ephemeral capture process, owns the permission.
-    unsafe {
-        if !CGPreflightScreenCaptureAccess() {
+    if !has_capture_permission() {
+        unsafe {
             let _ = CGRequestScreenCaptureAccess();
         }
     }
@@ -292,7 +299,7 @@ struct Item {
     height: u32,
     pid: u32,
 }
-pub fn enumerate() -> Vec<Source> {
+pub fn discover() -> crate::sources::Discovery {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Source>)>> =
         std::sync::Mutex::new(None);
     let mut cache = CACHE
@@ -301,58 +308,89 @@ pub fn enumerate() -> Vec<Source> {
     if let Some((at, sources)) = cache.as_ref()
         && at.elapsed() < std::time::Duration::from_millis(250)
     {
-        return sources.clone();
+        return crate::sources::Discovery::Available(sources.clone());
     }
-    let sources = enumerate_now();
-    *cache = Some((std::time::Instant::now(), sources.clone()));
-    sources
-}
-fn enumerate_now() -> Vec<Source> {
-    query::<Vec<Item>>("enumerate", json!({"action":"enumerate"}))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| Source {
-            info: SourceInfo {
-                id: format!("{}:{}", i.kind, i.id),
-                label: i.label,
-                width: i.width,
-                height: i.height,
-            },
-            target: if i.kind == "window" {
-                Target::Window {
-                    handle: i.id as u64,
-                    pid: i.pid,
-                }
+    match enumerate_now() {
+        Ok(sources) => {
+            if sources.is_empty() && !has_capture_permission() {
+                *cache = None;
+                return crate::sources::Discovery::PermissionDenied;
+            }
+            *cache = Some((std::time::Instant::now(), sources.clone()));
+            crate::sources::Discovery::Available(sources)
+        }
+        Err(_) => {
+            *cache = None;
+            if has_capture_permission() {
+                crate::sources::Discovery::Unavailable
             } else {
-                Target::Monitor(i.id as u64)
-            },
-        })
-        .collect()
+                crate::sources::Discovery::PermissionDenied
+            }
+        }
+    }
 }
-pub fn validate(source: &Source) -> bool {
+pub fn enumerate() -> Vec<Source> {
+    match discover() {
+        crate::sources::Discovery::Available(sources) => sources,
+        crate::sources::Discovery::PermissionDenied | crate::sources::Discovery::Unavailable => {
+            Vec::new()
+        }
+    }
+}
+fn enumerate_now() -> Result<Vec<Source>> {
+    Ok(
+        query::<Vec<Item>>("enumerate", json!({"action":"enumerate"}))?
+            .into_iter()
+            .map(|i| Source {
+                info: SourceInfo {
+                    id: format!("{}:{}", i.kind, i.id),
+                    label: i.label,
+                    width: i.width,
+                    height: i.height,
+                },
+                target: if i.kind == "window" {
+                    Target::Window {
+                        handle: i.id as u64,
+                        pid: i.pid,
+                    }
+                } else {
+                    Target::Monitor(i.id as u64)
+                },
+            })
+            .collect(),
+    )
+}
+pub fn validate_status(source: &Source) -> crate::sources::Validation {
+    use crate::sources::Validation;
     // Active validation includes minimized/off-Space windows so hiding or
     // switching Spaces does not tear down an active share.
     match &source.target {
-        Target::Pattern | Target::Camera(_) => true,
+        Target::Pattern | Target::Camera(_) => Validation::Valid,
         Target::Window { handle, pid } => {
             let (Ok(id), Ok(pid)) = (u32::try_from(*handle), i32::try_from(*pid)) else {
-                return false;
+                return Validation::Missing;
             };
-            query::<bool>(
+            match query::<bool>(
                 "validate",
                 json!({"action": "validate", "kind": "window", "id": id, "pid": pid}),
-            )
-            .unwrap_or(false)
+            ) {
+                Ok(true) => Validation::Valid,
+                Ok(false) => Validation::Missing,
+                Err(_) => Validation::TransientError,
+            }
         }
         Target::Monitor(id) => {
             let Ok(id) = u32::try_from(*id) else {
-                return false;
+                return Validation::Missing;
             };
-            query::<bool>(
+            match query::<bool>(
                 "validate",
                 json!({"action": "validate", "kind": "monitor", "id": id}),
-            )
-            .unwrap_or(false)
+            ) {
+                Ok(true) => Validation::Valid,
+                Ok(false) => Validation::Missing,
+                Err(_) => Validation::TransientError,
+            }
         }
     }
 }

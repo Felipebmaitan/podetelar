@@ -21,7 +21,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -1657,74 +1657,147 @@ impl Streams {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-async fn recover_screen_sources_with<E, A>(
-    snapshot: Arc<Mutex<Snapshot>>,
-    shutdown: Arc<Shutdown>,
-    active: Arc<AtomicBool>,
-    interval: Duration,
-    enumerate: E,
-    applications: A,
-) where
-    E: Fn() -> Vec<Source> + Send + Sync + 'static,
-    A: Fn() -> Result<Vec<audio::Application>> + Send + Sync + 'static,
+const DISCOVERY_UNAVAILABLE_ERROR: &str =
+    "Capture source discovery is temporarily unavailable. Retrying…";
+
+struct DiscoveryOutput {
+    sources: sources::Discovery,
+    encoders: Vec<Encoder>,
+    applications: Option<Result<Vec<audio::Application>>>,
+}
+
+fn run_discovery_with<D, E, A>(discover: D, encoders: E, applications: A) -> DiscoveryOutput
+where
+    D: FnOnce() -> sources::Discovery,
+    E: FnOnce() -> Vec<Encoder>,
+    A: FnOnce() -> Result<Vec<audio::Application>>,
 {
-    struct Guard(Arc<AtomicBool>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-    let _guard = Guard(active);
-    let enumerate = Arc::new(enumerate);
-    let applications = Arc::new(applications);
-    // Each retry launches a fresh ScreenCaptureKit helper. Run independently
-    // of the room worker so joining or reconnecting cannot delay recovery.
-    while !shutdown.requested.load(Ordering::Acquire) {
-        tokio::select! {
-            biased;
-            _ = shutdown.wait() => return,
-            _ = tokio::time::sleep(interval) => {}
-        }
-        if shutdown.requested.load(Ordering::Acquire) {
-            return;
-        }
-        let list = enumerate.clone();
-        let Ok(sources) = tokio::task::spawn_blocking(move || list()).await else {
-            return;
-        };
-        if sources.is_empty() {
-            continue;
-        }
-        update(&snapshot, |state| {
-            state.sources = sources.into_iter().map(|source| source.info).collect();
-            state.screen_recording_warning = false;
-        });
-        if !shutdown.requested.load(Ordering::Acquire) {
-            let apps = applications.clone();
-            if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || apps()).await {
-                update(&snapshot, |state| state.applications = found);
-            }
-        }
-        return;
+    let sources = discover();
+    let encoders = encoders();
+    let query_apps = match &sources {
+        sources::Discovery::Available(list) => !cfg!(target_os = "macos") || !list.is_empty(),
+        sources::Discovery::PermissionDenied | sources::Discovery::Unavailable => false,
+    };
+    let applications = query_apps.then(applications);
+    DiscoveryOutput {
+        sources,
+        encoders,
+        applications,
     }
 }
 
-#[cfg(target_os = "macos")]
-fn start_screen_recovery(
-    snapshot: &Arc<Mutex<Snapshot>>,
-    shutdown: &Arc<Shutdown>,
-    active: &Arc<AtomicBool>,
-) {
-    if !active.swap(true, Ordering::AcqRel) {
-        tokio::spawn(recover_screen_sources_with(
-            snapshot.clone(),
-            shutdown.clone(),
-            active.clone(),
-            Duration::from_millis(500),
-            sources::enumerate,
-            audio::applications,
-        ));
+struct SourceDiscovery {
+    job: Option<JoinHandle<DiscoveryOutput>>,
+    queued: bool,
+    retry_at: Option<Instant>,
+    unavailable_backoff: Duration,
+    initial: bool,
+}
+
+impl SourceDiscovery {
+    fn new() -> Self {
+        Self {
+            job: None,
+            queued: false,
+            retry_at: None,
+            unavailable_backoff: Duration::from_secs(1),
+            initial: true,
+        }
+    }
+
+    fn request(&mut self, shutdown: &Arc<Shutdown>) {
+        if shutdown.requested.load(Ordering::Acquire) {
+            return;
+        }
+        if self.job.is_some() {
+            self.queued = true;
+            return;
+        }
+        self.spawn();
+    }
+
+    fn spawn(&mut self) {
+        self.queued = false;
+        self.retry_at = None;
+        self.job = Some(tokio::task::spawn_blocking(|| {
+            run_discovery_with(
+                sources::discover,
+                crate::encoding::encoders,
+                audio::applications,
+            )
+        }));
+    }
+
+    fn apply(
+        &mut self,
+        output: DiscoveryOutput,
+        snapshot: &Arc<Mutex<Snapshot>>,
+        shutdown: &Arc<Shutdown>,
+        now: Instant,
+    ) {
+        if shutdown.requested.load(Ordering::Acquire) {
+            self.queued = false;
+            self.retry_at = None;
+            return;
+        }
+        let initial = self.initial;
+        self.initial = false;
+        match output.sources {
+            sources::Discovery::Available(list) => {
+                self.unavailable_backoff = Duration::from_secs(1);
+                self.retry_at = None;
+                update(snapshot, |state| {
+                    state.sources = list.into_iter().map(|source| source.info).collect();
+                    state.encoders = output.encoders;
+                    state.screen_recording_warning = false;
+                    if state.error == DISCOVERY_UNAVAILABLE_ERROR {
+                        state.error.clear();
+                    }
+                    match output.applications {
+                        Some(Ok(applications)) => state.applications = applications,
+                        Some(Err(_)) if initial => {
+                            state.error =
+                                "Audio application discovery is unavailable. Video remains available."
+                                    .into();
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            sources::Discovery::PermissionDenied => {
+                self.unavailable_backoff = Duration::from_secs(1);
+                self.retry_at = Some(now + Duration::from_millis(500));
+                update(snapshot, |state| {
+                    state.sources.clear();
+                    state.encoders = output.encoders;
+                    state.screen_recording_warning = true;
+                    if state.error == DISCOVERY_UNAVAILABLE_ERROR {
+                        state.error.clear();
+                    }
+                });
+            }
+            sources::Discovery::Unavailable => {
+                let delay = self.unavailable_backoff;
+                self.unavailable_backoff = (delay * 2).min(Duration::from_secs(10));
+                self.retry_at = Some(now + delay);
+                update(snapshot, |state| {
+                    state.encoders = output.encoders;
+                    state.screen_recording_warning = false;
+                    if state.error.is_empty() {
+                        state.error = DISCOVERY_UNAVAILABLE_ERROR.into();
+                    }
+                });
+            }
+        }
+    }
+
+    fn tick(&mut self, shutdown: &Arc<Shutdown>, now: Instant) {
+        if self.job.is_none()
+            && !shutdown.requested.load(Ordering::Acquire)
+            && (self.queued || self.retry_at.is_some_and(|at| now >= at))
+        {
+            self.spawn();
+        }
     }
 }
 
@@ -1739,9 +1812,12 @@ async fn worker(
     // encoder sessions. Camera discovery runs when sharing or refreshing cameras.
     #[cfg(windows)]
     let _ = gstreamer::Plugin::load_by_name("mediafoundation");
-    let sources = sources::enumerate();
-    #[cfg(target_os = "macos")]
-    let screen_recovery = Arc::new(AtomicBool::new(false));
+    let encoders = crate::encoding::encoders();
+    update(&snapshot, |state| {
+        state.encoders = encoders.clone();
+    });
+    let mut source_discovery = SourceDiscovery::new();
+    source_discovery.request(&shutdown);
     let mut cameras: Vec<camera::Device> = Vec::new();
     let mut camera_discovery: Option<JoinHandle<Result<Vec<camera::Device>>>> = None;
     let publish_cameras = |result: Result<Vec<camera::Device>>| {
@@ -1761,26 +1837,6 @@ async fn worker(
         });
         result
     };
-    let encoders = crate::encoding::encoders();
-    let applications =
-        (!cfg!(target_os = "macos") || !sources.is_empty()).then(audio::applications);
-    update(&snapshot, |state| {
-        state.sources = sources.iter().map(|source| source.info.clone()).collect();
-        state.encoders = encoders;
-        match applications {
-            Some(Ok(applications)) => state.applications = applications,
-            Some(Err(_)) => {
-                state.error =
-                    "Audio application discovery is unavailable. Video remains available.".into()
-            }
-            None => {}
-        }
-    });
-    #[cfg(target_os = "macos")]
-    if sources.is_empty() {
-        update(&snapshot, |state| state.screen_recording_warning = true);
-        start_screen_recovery(&snapshot, &shutdown, &screen_recovery);
-    }
     let mut session: Option<Session> = None;
     let mut streams = Streams::default();
     let mut playback = crate::playback::Playback::new();
@@ -1793,7 +1849,21 @@ async fn worker(
             biased;
             _ = shutdown.wait() => QueuedCommand { command: Command::Shutdown, capture: None, join: None },
             command = commands.recv() => command.unwrap_or(QueuedCommand { command: Command::Shutdown, capture: None, join: None }),
+            finished = async {
+                match &mut source_discovery.job {
+                    Some(job) => job.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                source_discovery.job = None;
+                if let Ok(output) = finished {
+                    source_discovery.apply(output, &snapshot, &shutdown, Instant::now());
+                }
+                source_discovery.tick(&shutdown, Instant::now());
+                continue;
+            }
             _ = tick.tick() => {
+                source_discovery.tick(&shutdown, Instant::now());
                 if camera_discovery.as_ref().is_some_and(JoinHandle::is_finished)
                     && let Some(job) = camera_discovery.take()
                 {
@@ -1848,31 +1918,7 @@ async fn worker(
         };
         let command = queued.command;
         if matches!(command, Command::RefreshSources) {
-            #[cfg(target_os = "macos")]
-            if screen_recovery.load(Ordering::Acquire) {
-                continue;
-            }
-            let refreshed = sources::enumerate();
-            let refreshed_apps =
-                (!cfg!(target_os = "macos") || !refreshed.is_empty()).then(audio::applications);
-            let empty = refreshed.is_empty();
-            update(&snapshot, |state| {
-                state.sources = refreshed.into_iter().map(|source| source.info).collect();
-                state.encoders = crate::encoding::encoders();
-                if let Some(Ok(applications)) = refreshed_apps {
-                    state.applications = applications;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    state.screen_recording_warning = empty;
-                }
-            });
-            #[cfg(target_os = "macos")]
-            if empty {
-                start_screen_recovery(&snapshot, &shutdown, &screen_recovery);
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = empty;
+            source_discovery.request(&shutdown);
             continue;
         }
         if let Command::RefreshCameras { preview_release } = command {
@@ -2547,69 +2593,112 @@ mod tests {
         assert!(!closed.load(Ordering::Acquire));
     }
 
-    #[tokio::test]
-    async fn screen_recovery_clears_warning_and_refreshes_audio_apps() {
-        let snapshot = Arc::new(Mutex::new(Snapshot {
-            screen_recording_warning: true,
-            ..Default::default()
-        }));
+    #[test]
+    fn source_discovery_distinguishes_permission_denied_unavailable_and_recovery() {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let shutdown = Arc::new(Shutdown::default());
-        let active = Arc::new(AtomicBool::new(true));
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = attempts.clone();
-        recover_screen_sources_with(
-            snapshot.clone(),
-            shutdown,
-            active.clone(),
-            Duration::from_millis(5),
-            move || {
-                if counter.fetch_add(1, Ordering::AcqRel) == 0 {
-                    Vec::new()
-                } else {
-                    vec![sources::fixture()]
-                }
-            },
-            || {
-                Ok(vec![audio::Application {
-                    id: "com.example.player".into(),
-                    label: "Player".into(),
-                }])
-            },
-        )
-        .await;
-        let state = snapshot.lock().unwrap();
-        assert!(!state.screen_recording_warning);
-        assert_eq!(state.sources.len(), 1);
-        assert_eq!(state.sources[0].id, "fixture");
-        assert_eq!(state.applications.len(), 1);
-        assert_eq!(state.applications[0].id, "com.example.player");
-        assert_eq!(attempts.load(Ordering::Acquire), 2);
-        assert!(!active.load(Ordering::Acquire));
+        let mut discovery = SourceDiscovery::new();
+        let now = Instant::now();
+
+        // Permission denied sets warning and schedules 500ms retry.
+        discovery.apply(
+            run_discovery_with(
+                || sources::Discovery::PermissionDenied,
+                Vec::new,
+                || unreachable!("audio apps skipped while permission denied"),
+            ),
+            &snapshot,
+            &shutdown,
+            now,
+        );
+        {
+            let state = snapshot.lock().unwrap();
+            assert!(state.screen_recording_warning);
+            assert!(state.error.is_empty());
+        }
+        assert_eq!(discovery.retry_at, Some(now + Duration::from_millis(500)));
+
+        // Non-permission discovery failure does NOT show Screen Recording banner and backs off.
+        discovery.apply(
+            run_discovery_with(
+                || sources::Discovery::Unavailable,
+                Vec::new,
+                || unreachable!("audio apps skipped when discovery unavailable"),
+            ),
+            &snapshot,
+            &shutdown,
+            now + Duration::from_secs(1),
+        );
+        {
+            let state = snapshot.lock().unwrap();
+            assert!(!state.screen_recording_warning);
+            assert_eq!(state.error, DISCOVERY_UNAVAILABLE_ERROR);
+        }
+        assert_eq!(discovery.retry_at, Some(now + Duration::from_secs(2)));
+        assert_eq!(discovery.unavailable_backoff, Duration::from_secs(2));
+
+        // Second consecutive unavailability doubles backoff.
+        discovery.apply(
+            run_discovery_with(
+                || sources::Discovery::Unavailable,
+                Vec::new,
+                || Ok(Vec::new()),
+            ),
+            &snapshot,
+            &shutdown,
+            now + Duration::from_secs(3),
+        );
+        assert_eq!(discovery.retry_at, Some(now + Duration::from_secs(5)));
+        assert_eq!(discovery.unavailable_backoff, Duration::from_secs(4));
+
+        // Successful discovery clears warning, transient error, and resets backoff.
+        discovery.apply(
+            run_discovery_with(
+                || sources::Discovery::Available(vec![sources::fixture()]),
+                Vec::new,
+                || {
+                    Ok(vec![audio::Application {
+                        id: "com.example.player".into(),
+                        label: "Player".into(),
+                    }])
+                },
+            ),
+            &snapshot,
+            &shutdown,
+            now + Duration::from_secs(6),
+        );
+        {
+            let state = snapshot.lock().unwrap();
+            assert!(!state.screen_recording_warning);
+            assert!(state.error.is_empty());
+            assert_eq!(state.sources.len(), 1);
+            assert_eq!(state.sources[0].id, "fixture");
+            assert_eq!(state.applications.len(), 1);
+            assert_eq!(state.applications[0].id, "com.example.player");
+        }
+        assert_eq!(discovery.retry_at, None);
+        assert_eq!(discovery.unavailable_backoff, Duration::from_secs(1));
     }
 
-    #[tokio::test]
-    async fn screen_recovery_stops_immediately_on_shutdown() {
-        let snapshot = Arc::new(Mutex::new(Snapshot {
-            screen_recording_warning: true,
-            ..Default::default()
-        }));
+    #[test]
+    fn source_discovery_discards_in_flight_results_after_shutdown() {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let shutdown = Arc::new(Shutdown::default());
-        let active = Arc::new(AtomicBool::new(true));
-        let task = tokio::spawn(recover_screen_sources_with(
-            snapshot.clone(),
-            shutdown.clone(),
-            active.clone(),
-            Duration::from_secs(60),
-            Vec::new,
-            || Ok(Vec::new()),
-        ));
-        tokio::task::yield_now().await;
         shutdown.request();
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("Recovery must stop promptly on shutdown")
-            .unwrap();
-        assert!(snapshot.lock().unwrap().screen_recording_warning);
-        assert!(!active.load(Ordering::Acquire));
+        let mut discovery = SourceDiscovery::new();
+        discovery.queued = true;
+        discovery.apply(
+            run_discovery_with(
+                || sources::Discovery::Available(vec![sources::fixture()]),
+                Vec::new,
+                || Ok(Vec::new()),
+            ),
+            &snapshot,
+            &shutdown,
+            Instant::now(),
+        );
+        assert!(snapshot.lock().unwrap().sources.is_empty());
+        assert!(!discovery.queued);
+        assert_eq!(discovery.retry_at, None);
     }
 }

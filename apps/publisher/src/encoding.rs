@@ -154,6 +154,141 @@ fn gpu_frames(source: &Source, mode: Mode) -> String {
     }
 }
 
+struct ValidationTracker {
+    deadline: Duration,
+    transient_since: Option<Instant>,
+}
+
+impl ValidationTracker {
+    fn new(deadline: Duration) -> Self {
+        Self {
+            deadline,
+            transient_since: None,
+        }
+    }
+
+    fn record(&mut self, outcome: sources::Validation, now: Instant) -> Result<()> {
+        match outcome {
+            sources::Validation::Valid => {
+                self.transient_since = None;
+                Ok(())
+            }
+            sources::Validation::Missing => {
+                bail!("The capture source closed or disconnected.")
+            }
+            sources::Validation::TransientError => {
+                let since = *self.transient_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= self.deadline {
+                    bail!(
+                        "The capture source could not be verified. Refresh sources and try again."
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+struct LiveValidator {
+    #[cfg(target_os = "macos")]
+    error: Arc<Mutex<Option<String>>>,
+    #[cfg(target_os = "macos")]
+    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    #[cfg(target_os = "macos")]
+    worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(not(target_os = "macos"))]
+    source: Source,
+    #[cfg(not(target_os = "macos"))]
+    tracker: ValidationTracker,
+}
+
+impl LiveValidator {
+    const TRANSIENT_DEADLINE: Duration = Duration::from_secs(6);
+
+    fn start(source: Source, stop: Arc<AtomicBool>) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let error = Arc::new(Mutex::new(None));
+            let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let worker = if matches!(source.target, Target::Window { .. } | Target::Monitor(_)) {
+                let error = error.clone();
+                let done = done.clone();
+                std::thread::Builder::new()
+                    .name("podetelar-source-validate".into())
+                    .spawn(move || {
+                        let mut tracker = ValidationTracker::new(Self::TRANSIENT_DEADLINE);
+                        let (lock, wake) = &*done;
+                        loop {
+                            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            if *guard || stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let (guard, _) = wake
+                                .wait_timeout(guard, Duration::from_millis(500))
+                                .unwrap_or_else(|p| p.into_inner());
+                            if *guard || stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            drop(guard);
+                            let outcome = sources::validate_live(&source);
+                            if let Err(err) = tracker.record(outcome, Instant::now()) {
+                                if let Ok(mut slot) = error.lock() {
+                                    *slot = Some(err.to_string());
+                                }
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            Self {
+                error,
+                done,
+                worker,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = stop;
+            Self {
+                source,
+                tracker: ValidationTracker::new(Self::TRANSIENT_DEADLINE),
+            }
+        }
+    }
+
+    fn check(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(slot) = self.error.lock()
+                && let Some(message) = slot.as_ref()
+            {
+                bail!("{message}");
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.tracker
+                .record(sources::validate_live(&self.source), Instant::now())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for LiveValidator {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.done;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        wake.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl Encoding {
     pub fn rate(&self) -> RateControl {
         self.rate.clone()
@@ -584,6 +719,7 @@ impl Encoding {
         let mut reported_frames = 0;
         let mut waiting_for_key = true;
         let mut last_key_request = Instant::now() - Duration::from_secs(1);
+        let mut validator = LiveValidator::start(self.capture.clone(), stop.clone());
         while !stop.load(Ordering::Acquire) {
             self.check_bus()?;
             if let Some(sample) = self.preview_sink.try_pull_sample(gst::ClockTime::ZERO)
@@ -742,10 +878,7 @@ impl Encoding {
                 counters.fps = counters.frames as f64 / counters.elapsed_seconds.max(0.001);
             }
             if last_report.elapsed() >= Duration::from_millis(500) {
-                ensure!(
-                    sources::validate(&self.capture),
-                    "The capture source closed or disconnected."
-                );
+                validator.check()?;
                 self.validate_dimensions()?;
                 counters.encoded_bps = ((counters.bytes - reported_bytes) as f64 * 8.0
                     / last_report.elapsed().as_secs_f64())
@@ -860,6 +993,55 @@ mod camera_view_tests {
         })();
         pipeline.set_state(gst::State::Null)?;
         result
+    }
+
+    #[test]
+    fn validation_tracker_retries_transient_errors_until_deadline_and_fails_immediately_on_missing()
+    {
+        let start = Instant::now();
+        let mut tracker = ValidationTracker::new(Duration::from_secs(6));
+        assert!(
+            tracker
+                .record(sources::Validation::TransientError, start)
+                .is_ok()
+        );
+        assert!(
+            tracker
+                .record(
+                    sources::Validation::TransientError,
+                    start + Duration::from_secs(5),
+                )
+                .is_ok()
+        );
+        // Recovery resets the transient error deadline.
+        assert!(
+            tracker
+                .record(sources::Validation::Valid, start + Duration::from_secs(5))
+                .is_ok()
+        );
+        assert!(
+            tracker
+                .record(
+                    sources::Validation::TransientError,
+                    start + Duration::from_secs(6),
+                )
+                .is_ok()
+        );
+        assert!(
+            tracker
+                .record(
+                    sources::Validation::TransientError,
+                    start + Duration::from_secs(12),
+                )
+                .is_err()
+        );
+        // Confirmed missing source fails immediately without waiting for the deadline.
+        let mut confirmed = ValidationTracker::new(Duration::from_secs(6));
+        assert!(
+            confirmed
+                .record(sources::Validation::Missing, start)
+                .is_err()
+        );
     }
 }
 

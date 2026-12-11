@@ -11,11 +11,21 @@ struct Request: Decodable {
     let action: String
     var kind: String?; var id: UInt32?; var width: Int?; var height: Int?; var fps: Int?
     var application: String?; var pid: Int32?; var created: UInt64?; var exclusions: [String]?
+    var ownerPid: Int32?; var ownerCreated: UInt64?
 }
 struct Item: Encodable {
     let kind: String; let id: UInt32; let label: String; let width: Int; let height: Int; let pid: Int32
 }
 struct Application: Encodable { let id: String; let label: String }
+struct WindowIdentity: Encodable { let created: UInt64; let protected: Bool }
+struct ProcessIdentity: Equatable, Comparable {
+    let pid: Int32
+    let started: UInt64
+    static func < (lhs: ProcessIdentity, rhs: ProcessIdentity) -> Bool {
+        lhs.pid != rhs.pid ? lhs.pid < rhs.pid : lhs.started < rhs.started
+    }
+}
+enum AncestryStatus { case protected, allowed, unknown }
 func processInfo(_ pid: Int32) -> (ppid: Int32, started: UInt64)? {
     guard pid > 1 else { return nil }
     var info = proc_bsdinfo()
@@ -23,60 +33,142 @@ func processInfo(_ pid: Int32) -> (ppid: Int32, started: UInt64)? {
     guard count == MemoryLayout<proc_bsdinfo>.size, info.pbi_start_tvsec > 0 else { return nil }
     return (Int32(info.pbi_ppid), info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
-func birth(_ app: NSRunningApplication) -> UInt64 {
-    processInfo(app.processIdentifier)?.started ?? 0
+func processPath(_ pid: Int32) -> String? {
+    guard pid > 1 else { return nil }
+    var buffer = [CChar](repeating: 0, count: 4096)
+    let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+    guard length > 0 else { return nil }
+    return String(cString: buffer)
+}
+func bundleInfo(forExecutablePath path: String) -> (bundleId: String?, appName: String?) {
+    var url = URL(fileURLWithPath: path)
+    for _ in 0..<8 {
+        if url.pathExtension.lowercased() == "app" {
+            let bundle = Bundle(url: url)
+            let name = url.deletingPathExtension().lastPathComponent
+            return (bundle?.bundleIdentifier, name)
+        }
+        let parent = url.deletingLastPathComponent()
+        if parent.path == url.path { break }
+        url = parent
+    }
+    return (nil, nil)
 }
 func isInProcessTree(_ pid: Int32, rootPid: Int32, rootCreated: UInt64) -> Bool {
-    guard pid > 1, rootPid > 1, rootCreated > 0 else { return false }
-    var current = pid
-    var visited = Set<Int32>()
-    for _ in 0..<32 {
-        guard current > 1, visited.insert(current).inserted, let info = processInfo(current) else { return false }
-        if current == rootPid { return info.started == rootCreated }
-        current = info.ppid
-    }
-    return false
-}
-func hasAncestor(_ pid: Int32, in targets: Set<Int32>) -> Bool {
-    guard pid > 1, !targets.isEmpty else { return false }
+    guard pid > 1, rootPid > 1, rootCreated > 0, var info = processInfo(pid) else { return false }
     var current = pid
     var visited = Set<Int32>()
     for _ in 0..<32 {
         guard current > 1, visited.insert(current).inserted else { return false }
-        if targets.contains(current) { return true }
-        guard let info = processInfo(current) else { return false }
-        current = info.ppid
+        if current == rootPid { return info.started == rootCreated }
+        let parentPid = info.ppid
+        guard parentPid > 1, let parentInfo = processInfo(parentPid), parentInfo.started <= info.started else {
+            return false
+        }
+        current = parentPid
+        info = parentInfo
     }
     return false
 }
-func isProtectedRoot(_ app: SCRunningApplication, exclusions: Set<String>) -> Bool {
-    let bundle = app.bundleIdentifier.lowercased()
-    let name = app.applicationName.lowercased()
-    return bundle.hasPrefix("app.podetelar.")
-        || bundle.contains("discord")
-        || name.contains("discord")
-        || exclusions.contains(app.bundleIdentifier)
-}
-func protectedApps(in content: SCShareableContent, exclusions: Set<String>) -> Set<Int32> {
-    var rootPids = Set<Int32>()
-    for app in content.applications where isProtectedRoot(app, exclusions: exclusions) {
-        rootPids.insert(app.processID)
+func isProtectedIdentifiers(bundleId: String?, name: String?, executableName: String?, exclusions: Set<String>) -> Bool {
+    if let raw = bundleId, !raw.isEmpty {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("app.podetelar.") || lower.contains("discord") || exclusions.contains(raw) {
+            return true
+        }
     }
-    var protectedPids = rootPids
-    protectedPids.insert(ProcessInfo.processInfo.processIdentifier)
-    protectedPids.insert(getppid())
-    for app in content.applications where hasAncestor(app.processID, in: rootPids) {
-        protectedPids.insert(app.processID)
+    if let name = name?.lowercased(), !name.isEmpty {
+        if name == "podetelar" || name.contains("discord") { return true }
     }
-    return protectedPids
+    if let exe = executableName?.lowercased(), !exe.isEmpty {
+        if exe == "podetelar" || exe == "podetelar-publisher" || exe == "podetelarinstalled" || exe.contains("discord") {
+            return true
+        }
+    }
+    return false
 }
-func displayLabel(_ displayID: CGDirectDisplayID, index: Int, width: Int, height: Int) -> String {
+func isProtectedNode(
+    _ pid: Int32,
+    started: UInt64,
+    ownerPid: Int32?,
+    ownerCreated: UInt64?,
+    exclusions: Set<String>,
+    appsByPid: [Int32: SCRunningApplication]
+) -> Bool {
+    if pid == ProcessInfo.processInfo.processIdentifier { return true }
+    if let ownerPid, pid == ownerPid, ownerCreated == nil || ownerCreated == started { return true }
+    if let app = appsByPid[pid],
+       isProtectedIdentifiers(bundleId: app.bundleIdentifier, name: app.applicationName, executableName: nil, exclusions: exclusions) {
+        return true
+    }
+    if let running = NSRunningApplication(processIdentifier: pid),
+       isProtectedIdentifiers(bundleId: running.bundleIdentifier, name: running.localizedName, executableName: running.executableURL?.lastPathComponent, exclusions: exclusions) {
+        return true
+    }
+    if let path = processPath(pid) {
+        let exe = URL(fileURLWithPath: path).lastPathComponent
+        let (bundleId, appName) = bundleInfo(forExecutablePath: path)
+        if isProtectedIdentifiers(bundleId: bundleId, name: appName, executableName: exe, exclusions: exclusions) {
+            return true
+        }
+    }
+    return false
+}
+func ancestryStatus(
+    for pid: Int32,
+    ownerPid: Int32?,
+    ownerCreated: UInt64?,
+    exclusions: Set<String>,
+    appsByPid: [Int32: SCRunningApplication]
+) -> AncestryStatus {
+    if pid == ProcessInfo.processInfo.processIdentifier || pid == getppid() { return .protected }
+    guard var info = processInfo(pid) else { return .unknown }
+    var current = pid
+    var visited = Set<Int32>()
+    for _ in 0..<32 {
+        guard current > 1, visited.insert(current).inserted else { return .unknown }
+        if isProtectedNode(current, started: info.started, ownerPid: ownerPid, ownerCreated: ownerCreated, exclusions: exclusions, appsByPid: appsByPid) {
+            return .protected
+        }
+        let parentPid = info.ppid
+        if parentPid <= 1 { return .allowed }
+        guard let parentInfo = processInfo(parentPid), parentInfo.started <= info.started else {
+            return .unknown
+        }
+        current = parentPid
+        info = parentInfo
+    }
+    return .unknown
+}
+func displayBaseName(_ displayID: CGDirectDisplayID, index: Int) -> String {
     let key = NSDeviceDescriptionKey("NSScreenNumber")
     if let screen = NSScreen.screens.first(where: { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == displayID }) {
         let name = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty { return "\(name) · \(width)×\(height)" }
+        if !name.isEmpty { return name }
     }
-    return "Monitor \(index + 1) · \(width)×\(height)"
+    return "Monitor \(index + 1)"
+}
+func displayLabels(for displays: [SCDisplay]) -> [String] {
+    let baseNames = displays.enumerated().map { index, display in
+        displayBaseName(display.displayID, index: index)
+    }
+    var counts: [String: Int] = [:]
+    for name in baseNames { counts[name, default: 0] += 1 }
+    var seen: [String: Int] = [:]
+    return zip(displays, baseNames).map { display, base in
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let width = Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale)))
+        let height = Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale)))
+        let label: String
+        if (counts[base] ?? 0) > 1 {
+            let ordinal = seen[base, default: 0] + 1
+            seen[base] = ordinal
+            label = "\(base) \(ordinal)"
+        } else {
+            label = base
+        }
+        return "\(label) · \(width)×\(height)"
+    }
 }
 func windowLabel(_ window: SCWindow) -> String {
     let appName = (window.owningApplication?.applicationName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,7 +185,8 @@ func fail(line: UInt = #line) -> Never {
 
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
-    var audioProcesses: [Int32] = []
+    var audioProcesses: [ProcessIdentity] = []
+    var pinnedOwnerCreated: UInt64?
     var targetWidth = 0
     var targetHeight = 0
     let audio: Bool
@@ -109,27 +202,47 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                   let status = attachments.first?[.status] as? Int,
                   status == SCFrameStatus.complete.rawValue,
                   let image = sample.imageBuffer else { return }
-            CVPixelBufferLockBaseAddress(image, .readOnly)
+            guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { fail() }
             defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
             guard CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
                   let base = CVPixelBufferGetBaseAddress(image) else { fail() }
             let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
             let stride = CVPixelBufferGetBytesPerRow(image)
             guard width == targetWidth, height == targetHeight, width * 4 <= stride else { return }
-            let rect = (attachments.first?[.contentRect] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
-            let scale = (attachments.first?[.scaleFactor] as? CGFloat) ?? 1.0
-            let contentWidth = rect.map { min(width, max(0, Int(($0.width * scale).rounded()))) } ?? width
-            let contentHeight = rect.map { min(height, max(0, Int(($0.height * scale).rounded()))) } ?? height
-            if rect?.origin == .zero, contentWidth > 0, contentHeight > 0, (contentWidth < width || contentHeight < height) {
-                let padX = (width - contentWidth) / 2
-                let padY = (height - contentHeight) / 2
+            var copyRect: (x: Int, y: Int, w: Int, h: Int)?
+            if let rect = (attachments.first?[.contentRect] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }) {
+                let rawScale = (attachments.first?[.scaleFactor] as? CGFloat) ?? 1.0
+                if rawScale.isFinite, rawScale > 0,
+                   rect.origin.x.isFinite, rect.origin.y.isFinite,
+                   rect.size.width.isFinite, rect.size.height.isFinite,
+                   rect.size.width > 0, rect.size.height > 0 {
+                    let minX = (rect.origin.x * rawScale).rounded()
+                    let minY = (rect.origin.y * rawScale).rounded()
+                    let maxX = ((rect.origin.x + rect.size.width) * rawScale).rounded()
+                    let maxY = ((rect.origin.y + rect.size.height) * rawScale).rounded()
+                    if minX.isFinite, minY.isFinite, maxX.isFinite, maxY.isFinite {
+                        let clampedMinX = Int(max(0, min(CGFloat(width), minX)))
+                        let clampedMinY = Int(max(0, min(CGFloat(height), minY)))
+                        let clampedMaxX = Int(max(0, min(CGFloat(width), maxX)))
+                        let clampedMaxY = Int(max(0, min(CGFloat(height), maxY)))
+                        let cw = clampedMaxX - clampedMinX
+                        let ch = clampedMaxY - clampedMinY
+                        if cw > 0, ch > 0, (cw < width || ch < height || clampedMinX != 0 || clampedMinY != 0) {
+                            copyRect = (clampedMinX, clampedMinY, cw, ch)
+                        }
+                    }
+                }
+            }
+            if let region = copyRect {
+                let padX = (width - region.w) / 2
+                let padY = (height - region.h) / 2
                 data = Data(count: width * height * 4)
                 data.withUnsafeMutableBytes { dst in
                     guard let out = dst.baseAddress else { return }
-                    for row in 0..<contentHeight {
-                        let srcRow = base.advanced(by: row * stride)
+                    for row in 0..<region.h {
+                        let srcRow = base.advanced(by: (region.y + row) * stride + region.x * 4)
                         let dstRow = out.advanced(by: ((padY + row) * width + padX) * 4)
-                        memcpy(dstRow, srcRow, contentWidth * 4)
+                        memcpy(dstRow, srcRow, region.w * 4)
                     }
                 }
             } else {
@@ -178,30 +291,58 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             try FileHandle.standardOutput.write(contentsOf: data)
         } catch { fail() }
     }
-    @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) -> (SCContentFilter, [Int32]) {
+    @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) -> (SCContentFilter, [ProcessIdentity]) {
         guard let display = content.displays.first else { fail() }
         let exclusions = Set(request.exclusions ?? [])
-        let protectedPids = protectedApps(in: content, exclusions: exclusions)
-        let chosen: [SCRunningApplication]
+        let ownerCreated = request.ownerCreated ?? pinnedOwnerCreated
+        let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
+        func eligibleIdentity(_ app: SCRunningApplication) -> ProcessIdentity? {
+            guard let info = processInfo(app.processID),
+                  ancestryStatus(for: app.processID, ownerPid: request.ownerPid, ownerCreated: ownerCreated, exclusions: exclusions, appsByPid: appsByPid) == .allowed else {
+                return nil
+            }
+            return ProcessIdentity(pid: app.processID, started: info.started)
+        }
+        var chosenApps: [SCRunningApplication] = []
+        var chosenIdentities: [ProcessIdentity] = []
         if let id = request.application {
-            chosen = content.applications.filter { $0.bundleIdentifier == id && !protectedPids.contains($0.processID) }
+            for candidate in content.applications where candidate.bundleIdentifier == id {
+                if let identity = eligibleIdentity(candidate) {
+                    chosenApps.append(candidate)
+                    chosenIdentities.append(identity)
+                }
+            }
         } else if let pid = request.pid, let created = request.created {
-            guard let app = NSRunningApplication(processIdentifier: pid),
-                  processInfo(pid)?.started == created,
-                  let selected = content.applications.first(where: { $0.processID == pid }), !protectedPids.contains(selected.processID),
-                  (app.bundleIdentifier ?? "") == selected.bundleIdentifier else { fail() }
+            guard let info = processInfo(pid), info.started == created,
+                  let selected = appsByPid[pid],
+                  ancestryStatus(for: pid, ownerPid: request.ownerPid, ownerCreated: ownerCreated, exclusions: exclusions, appsByPid: appsByPid) == .allowed else {
+                fail()
+            }
+            if let running = NSRunningApplication(processIdentifier: pid),
+               (running.bundleIdentifier ?? "") != selected.bundleIdentifier {
+                fail()
+            }
             // Include descendant processes (e.g. browser/Electron/game helpers) while
-            // keeping protected descendants out of the mix.
-            chosen = content.applications.filter { candidate in
-                !protectedPids.contains(candidate.processID)
-                    && (candidate.processID == pid || isInProcessTree(candidate.processID, rootPid: pid, rootCreated: created))
+            // omitting protected or unverifiable descendants from the mix.
+            for candidate in content.applications {
+                guard candidate.processID == pid || isInProcessTree(candidate.processID, rootPid: pid, rootCreated: created),
+                      let identity = eligibleIdentity(candidate) else {
+                    continue
+                }
+                chosenApps.append(candidate)
+                chosenIdentities.append(identity)
             }
         } else {
             // Positive membership prevents newly launched excluded applications
             // from leaking audio before the next inventory refresh.
-            chosen = content.applications.filter { !protectedPids.contains($0.processID) }
+            for candidate in content.applications {
+                if let identity = eligibleIdentity(candidate) {
+                    chosenApps.append(candidate)
+                    chosenIdentities.append(identity)
+                }
+            }
         }
-        return (SCContentFilter(display: display, including: chosen, exceptingWindows: []), chosen.map(\.processID).sorted())
+        return (SCContentFilter(display: display, including: chosenApps, exceptingWindows: []), chosenIdentities.sorted())
     }
     @MainActor func refreshAudio(_ request: Request) async throws {
         guard audio, let stream else { return }
@@ -213,6 +354,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
     @MainActor func start(_ request: Request) async throws {
+        if let ownerPid = request.ownerPid {
+            pinnedOwnerCreated = request.ownerCreated ?? processInfo(ownerPid)?.started
+            guard pinnedOwnerCreated != nil else { fail() }
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let filter: SCContentFilter
         if audio {
@@ -268,18 +413,20 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     if action == "enumerate" || action == "applications" {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: action == "enumerate")
         if action == "applications" {
-            let protectedPids = protectedApps(in: content, exclusions: [])
+            let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
             let apps = content.applications.filter {
-                !$0.bundleIdentifier.isEmpty && !protectedPids.contains($0.processID)
+                !$0.bundleIdentifier.isEmpty
+                    && ancestryStatus(for: $0.processID, ownerPid: request.ownerPid, ownerCreated: request.ownerCreated, exclusions: [], appsByPid: appsByPid) == .allowed
             }
             var seen = Set<String>()
             try emit(apps.filter { seen.insert($0.bundleIdentifier).inserted }.map { Application(id: $0.bundleIdentifier, label: $0.applicationName) })
         } else {
-            var items = content.displays.enumerated().map { index, display in
+            let labels = displayLabels(for: content.displays)
+            var items = zip(content.displays, labels).map { display, label in
                 let filter = SCContentFilter(display: display, excludingWindows: [])
                 let width = Int(ceil(filter.contentRect.width * CGFloat(filter.pointPixelScale)))
                 let height = Int(ceil(filter.contentRect.height * CGFloat(filter.pointPixelScale)))
-                return Item(kind: "monitor", id: display.displayID, label: displayLabel(display.displayID, index: index, width: width, height: height), width: width, height: height, pid: 0)
+                return Item(kind: "monitor", id: display.displayID, label: label, width: width, height: height, pid: 0)
             }
             items += content.windows.compactMap { window -> Item? in
                 guard window.windowLayer == 0,
@@ -308,8 +455,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         try emit(valid)
     } else if action == "identity" {
-        guard let app = NSRunningApplication(processIdentifier: Int32(request.id ?? 0)) else { fail() }
-        try emit(birth(app))
+        let pid = Int32(request.id ?? 0)
+        guard let info = processInfo(pid) else { fail() }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
+        let exclusions = Set(request.exclusions ?? [])
+        let status = ancestryStatus(for: pid, ownerPid: request.ownerPid, ownerCreated: request.ownerCreated, exclusions: exclusions, appsByPid: appsByPid)
+        try emit(WindowIdentity(created: info.started, protected: status != .allowed))
     } else {
         let capture = Capture(audio: action == "audio")
         try await capture.start(request)

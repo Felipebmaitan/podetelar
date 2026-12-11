@@ -56,6 +56,8 @@ pub enum Validation {
 }
 
 pub enum Discovery {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Cancelled,
     Available(Vec<Source>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     PermissionDenied,

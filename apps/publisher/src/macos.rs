@@ -9,6 +9,10 @@ use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
 };
 pub(crate) use titlebar::Titlebar;
@@ -334,6 +338,9 @@ pub fn discover_cancellable(cancel: Option<&dyn Fn() -> bool>) -> crate::sources
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cancel.is_some_and(|cancelled| cancelled()) {
+        return crate::sources::Discovery::Cancelled;
+    }
     match result {
         Ok(sources) => {
             if sources.is_empty() && !has_capture_permission() {
@@ -356,9 +363,9 @@ pub fn discover_cancellable(cancel: Option<&dyn Fn() -> bool>) -> crate::sources
 pub fn enumerate() -> Vec<Source> {
     match discover() {
         crate::sources::Discovery::Available(sources) => sources,
-        crate::sources::Discovery::PermissionDenied | crate::sources::Discovery::Unavailable => {
-            Vec::new()
-        }
+        crate::sources::Discovery::Cancelled
+        | crate::sources::Discovery::PermissionDenied
+        | crate::sources::Discovery::Unavailable => Vec::new(),
     }
 }
 fn enumerate_now(cancel: Option<&dyn Fn() -> bool>) -> Result<Vec<Source>> {
@@ -426,6 +433,7 @@ pub fn validate_status_cancellable(
 /// Drops before the pipeline: kill closes a blocked pipe, then join its reader.
 /// appsrc never blocks, and only two frames can remain queued.
 pub struct Capture {
+    audio_inventory: Arc<AtomicU64>,
     child: Child,
     reader: Option<JoinHandle<()>>,
 }
@@ -439,6 +447,13 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    // The upper word changes at every filter boundary, even if the count
+    // stays constant. Offset tags let the consumer discard queued old PCM.
+    pub fn audio_inventory(&self) -> (u64, usize) {
+        let state = self.audio_inventory.load(Ordering::Acquire);
+        (state >> 32, state as u32 as usize)
+    }
+
     pub fn attach(
         pipeline: &gst::Pipeline,
         name: &str,
@@ -459,29 +474,46 @@ impl Capture {
             .stdout
             .take()
             .context("Missing macOS capture output.")?;
+        let audio = action == "audio";
+        let audio_inventory = Arc::new(AtomicU64::new(0));
+        let inventory = audio_inventory.clone();
         let reader = std::thread::spawn(move || {
+            let mut generation = 0_u64;
             loop {
                 let mut header = [0; 4];
                 if output.read_exact(&mut header).is_err() {
                     break;
                 }
-                let size = u32::from_le_bytes(header) as usize;
+                let word = u32::from_le_bytes(header);
+                if audio && word & 0x8000_0000 != 0 {
+                    generation += 1;
+                    inventory.store(
+                        (generation << 32) | u64::from(word & 0x7fff_ffff),
+                        Ordering::Release,
+                    );
+                    continue;
+                }
+                let size = word as usize;
                 if size == 0 || size > max_packet || fixed_packet.is_some_and(|fixed| fixed != size)
                 {
                     break;
                 }
                 let mut data = vec![0; size];
-                if output.read_exact(&mut data).is_err()
-                    || source
-                        .push_buffer(gst::Buffer::from_mut_slice(data))
-                        .is_err()
-                {
+                if output.read_exact(&mut data).is_err() {
+                    break;
+                }
+                let mut buffer = gst::Buffer::from_mut_slice(data);
+                if audio {
+                    buffer.make_mut().set_offset(generation);
+                }
+                if source.push_buffer(buffer).is_err() {
                     break;
                 }
             }
             let _ = source.end_of_stream();
         });
         Ok(Self {
+            audio_inventory,
             child,
             reader: Some(reader),
         })

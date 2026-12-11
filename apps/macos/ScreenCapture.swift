@@ -11,7 +11,7 @@ struct Request: Decodable {
     let action: String
     var kind: String?; var id: UInt32?; var width: Int?; var height: Int?; var fps: Int?
     var application: String?; var pid: Int32?; var created: UInt64?; var exclusions: [String]?
-    var ownerPid: Int32?; var ownerCreated: UInt64?
+    var ownerPid: Int32?; var ownerCreated: UInt64?; var audioControl: Bool?
 }
 struct Item: Encodable {
     let kind: String; let id: UInt32; let label: String; let width: Int; let height: Int; let pid: Int32
@@ -107,6 +107,36 @@ func nodeStatus(
     // Fail closed when an ancestor has no readable identifying metadata.
     return identified ? .allowed : .unknown
 }
+enum InventoryError: Error { case incomplete }
+
+// A PPID of 1 can mean either a launchd job or a reparented helper. Only the
+// former has a live job in the user's launchd domain. Never log job labels.
+func launchRoots() throws -> Set<ProcessIdentity> {
+    let task = Process()
+    let pipe = Pipe()
+    task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    task.arguments = ["list"]
+    task.standardInput = FileHandle.nullDevice
+    task.standardError = FileHandle.nullDevice
+    task.standardOutput = pipe
+    let before = Date().timeIntervalSince1970 * 1_000_000
+    try task.run()
+    let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 1, execute: timeout)
+    defer { timeout.cancel() }
+    let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0 else { throw InventoryError.incomplete }
+    let roots = String(decoding: bytes, as: UTF8.self).split(whereSeparator: { $0.isNewline }).compactMap { line -> ProcessIdentity? in
+        guard let field = line.split(whereSeparator: { $0.isWhitespace }).first,
+              let pid = Int32(field), let info = processInfo(pid),
+              info.ppid == 1, Double(info.started) < before else { return nil }
+        return ProcessIdentity(pid: pid, started: info.started)
+    }
+    guard !roots.isEmpty else { throw InventoryError.incomplete }
+    return Set(roots)
+}
+
 func evaluateAncestry(
     for pid: Int32,
     initialInfo: (ppid: Int32, started: UInt64),
@@ -114,6 +144,7 @@ func evaluateAncestry(
     ownerCreated: UInt64?,
     exclusions: Set<String>,
     appsByPid: [Int32: SCRunningApplication],
+    roots: Set<ProcessIdentity>,
     excludedIdentities: Set<ProcessIdentity> = [],
     requiredRoot: ProcessIdentity? = nil
 ) -> (status: AncestryStatus, inRequiredTree: Bool) {
@@ -146,7 +177,8 @@ func evaluateAncestry(
         if status != .allowed { return (status, false) }
         let parentPid = info.ppid
         if parentPid <= 1 {
-            guard processInfo(pid)?.started == initialInfo.started else { return (.unknown, false) }
+            guard roots.contains(ProcessIdentity(pid: current, started: info.started)),
+                  processInfo(pid)?.started == initialInfo.started else { return (.unknown, false) }
             return (.allowed, inTree)
         }
         guard let parentInfo = processInfo(parentPid), parentInfo.started <= info.started else {
@@ -202,6 +234,10 @@ func fail(line: UInt = #line) -> Never {
 
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
+    private let samples = DispatchQueue(label: "app.podetelar.capture")
+    private var muted = false
+    private var audioControl = false
+    private var resumeAfter = CMTime.invalid
     var audioProcesses: [ProcessIdentity] = []
     var excludedIdentities = Set<ProcessIdentity>()
     var consecutiveRefreshErrors = 0
@@ -268,6 +304,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 for row in 0..<height { data.append(base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self), count: width * 4) }
             }
         } else if type == .audio && audio {
+            if muted || (resumeAfter.isValid && !(sample.presentationTimeStamp >= resumeAfter)) { return }
             // ScreenCaptureKit supplies 48 kHz planar Float32. Interleave S16 stereo
             // for the existing transport. Never open a microphone or input device.
             guard let description = sample.formatDescription,
@@ -310,13 +347,31 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             try FileHandle.standardOutput.write(contentsOf: data)
         } catch { fail() }
     }
-    @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) -> (SCContentFilter, [ProcessIdentity]) {
-        guard let display = content.displays.first else { fail() }
+    // Serialize filter transitions with PCM writes. The high bit distinguishes
+    // an inventory boundary from the bounded payload length. Legacy standalone
+    // audio probes receive only PCM packets.
+    @MainActor func setAudioGate(_ count: Int?) {
+        samples.sync {
+            muted = count == nil
+            if !muted { resumeAfter = CMClockGetTime(CMClockGetHostTimeClock()) }
+            guard audioControl else { return }
+            var header = (0x80000000 | UInt32(count ?? 0)).littleEndian
+            do {
+                try withUnsafeBytes(of: &header) { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
+            } catch { fail() }
+        }
+    }
+    @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) throws -> (SCContentFilter, [ProcessIdentity]) {
+        guard let display = content.displays.first else { throw InventoryError.incomplete }
+        let roots = try launchRoots()
         let exclusions = Set(request.exclusions ?? [])
         let ownerCreated = request.ownerCreated ?? pinnedOwnerCreated
         let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
         // Prune exited processes from remembered exclusions while keeping surviving reparented children excluded.
-        excludedIdentities = excludedIdentities.filter { processInfo($0.pid)?.started == $0.started }
+        excludedIdentities = excludedIdentities.filter { identity in
+            if let current = processInfo(identity.pid) { return current.started == identity.started }
+            return kill(identity.pid, 0) == 0 || errno != ESRCH
+        }
         func eligibleIdentity(_ app: SCRunningApplication, requiredRoot: ProcessIdentity? = nil) -> ProcessIdentity? {
             guard let info = processInfo(app.processID) else { return nil }
             let identity = ProcessIdentity(pid: app.processID, started: info.started)
@@ -327,6 +382,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 ownerCreated: ownerCreated,
                 exclusions: exclusions,
                 appsByPid: appsByPid,
+                roots: roots,
                 excludedIdentities: excludedIdentities,
                 requiredRoot: requiredRoot
             )
@@ -358,7 +414,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let selected = appsByPid[pid],
                   let rootIdentity = eligibleIdentity(selected, requiredRoot: root),
                   rootIdentity == root else {
-                fail()
+                if excludedIdentities.contains(root) { fail() }
+                throw InventoryError.incomplete
             }
             // Include descendant processes (e.g. browser/Electron/game helpers) while
             // omitting protected or unverifiable descendants from the mix.
@@ -378,28 +435,40 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         }
+        if let pid = request.pid, let created = request.created,
+           !chosenIdentities.contains(ProcessIdentity(pid: pid, started: created)) {
+            throw InventoryError.incomplete
+        }
         return (SCContentFilter(display: display, including: chosenApps, exceptingWindows: []), chosenIdentities.sorted())
     }
     @MainActor func refreshAudio(_ request: Request) async throws {
         guard audio, let stream else { return }
-        if let pid = request.pid, let created = request.created, processInfo(pid)?.started != created {
-            fail()
-        }
+        // A stalled ScreenCaptureKit request can keep emitting old samples.
+        // Bound the whole transaction independently of the PCM watchdog.
+        let timeout = DispatchWorkItem { fail() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: timeout)
+        defer { timeout.cancel() }
         do {
+            if let pid = request.pid, let created = request.created {
+                guard let info = processInfo(pid) else {
+                    if kill(pid, 0) != 0 && errno == ESRCH { fail() }
+                    throw InventoryError.incomplete
+                }
+                if info.started != created { fail() }
+            }
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-            let (filter, processes) = audioFilter(request, content)
-            if processes != audioProcesses {
+            let (filter, processes) = try audioFilter(request, content)
+            if processes != audioProcesses || consecutiveRefreshErrors != 0 {
+                if !Set(audioProcesses).isSubset(of: processes) { setAudioGate(nil) }
                 try await stream.updateContentFilter(filter)
                 audioProcesses = processes
+                setAudioGate(processes.count)
             }
             consecutiveRefreshErrors = 0
         } catch {
-            // Keep the existing positive-membership filter across brief ScreenCaptureKit
-            // hiccups, but still fail closed if refresh failures persist.
+            setAudioGate(nil)
             consecutiveRefreshErrors += 1
-            if consecutiveRefreshErrors >= 5 {
-                throw error
-            }
+            if consecutiveRefreshErrors >= 5 { throw error }
         }
     }
     @MainActor func start(_ request: Request) async throws {
@@ -410,7 +479,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let filter: SCContentFilter
         if audio {
-            (filter, audioProcesses) = audioFilter(request, content)
+            (filter, audioProcesses) = try audioFilter(request, content)
+            audioControl = request.audioControl == true
+            setAudioGate(audioProcesses.count)
         } else if request.kind == "window" {
             guard let window = content.windows.first(where: {
                 $0.windowID == request.id
@@ -439,7 +510,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         config.sampleRate = 48000
         config.channelCount = 2
         let capture = SCStream(filter: filter, configuration: config, delegate: self)
-        try capture.addStreamOutput(self, type: audio ? .audio : .screen, sampleHandlerQueue: DispatchQueue(label: "app.podetelar.capture"))
+        try capture.addStreamOutput(self, type: audio ? .audio : .screen, sampleHandlerQueue: samples)
         stream = capture
         try await capture.startCapture()
     }
@@ -464,6 +535,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         if action == "applications" {
             let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
             let ownerCreated = request.ownerCreated ?? request.ownerPid.flatMap { processInfo($0)?.started }
+            let roots = try launchRoots()
             let apps = content.applications.filter { candidate in
                 guard !candidate.bundleIdentifier.isEmpty, let info = processInfo(candidate.processID) else { return false }
                 return evaluateAncestry(
@@ -472,7 +544,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                     ownerPid: request.ownerPid,
                     ownerCreated: ownerCreated,
                     exclusions: [],
-                    appsByPid: appsByPid
+                    appsByPid: appsByPid,
+                    roots: roots
                 ).status == .allowed
             }
             var seen = Set<String>()
@@ -524,7 +597,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             ownerPid: request.ownerPid,
             ownerCreated: ownerCreated,
             exclusions: exclusions,
-            appsByPid: appsByPid
+            appsByPid: appsByPid,
+            roots: try launchRoots()
         )
         try emit(WindowIdentity(created: info.started, protected: evaluated.status != .allowed))
     } else {

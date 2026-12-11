@@ -84,7 +84,9 @@ impl Preview {
         Self::with_capture(|info, cancelled| {
             let sources = match sources::discover_cancellable(Some(cancelled)) {
                 sources::Discovery::Available(sources) => sources,
-                sources::Discovery::PermissionDenied | sources::Discovery::Unavailable => {
+                sources::Discovery::Cancelled
+                | sources::Discovery::PermissionDenied
+                | sources::Discovery::Unavailable => {
                     return None;
                 }
             };

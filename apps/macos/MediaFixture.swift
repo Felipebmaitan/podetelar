@@ -1,6 +1,21 @@
 // MIT. Explicit local audio/window qualification fixture; never packaged.
 import AppKit
 import AVFoundation
+// Exit before the first audio inventory, leaving a helper with PPID 1.
+// Limit the helper's lifetime even if the qualification script is interrupted.
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--orphan" {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[2])
+    child.arguments = ["--short-lived"]
+    child.standardOutput = FileHandle.nullDevice
+    child.standardError = FileHandle.nullDevice
+    try child.run()
+    print(child.processIdentifier)
+    exit(0)
+}
+if CommandLine.arguments.contains("--short-lived") {
+    DispatchQueue.global().asyncAfter(deadline: .now() + 12) { exit(0) }
+}
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let window = NSWindow(contentRect: NSRect(x:80,y:80,width:640,height:360), styleMask:[.titled,.closable], backing:.buffered, defer:false)

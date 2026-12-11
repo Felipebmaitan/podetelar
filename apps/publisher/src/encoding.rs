@@ -225,7 +225,7 @@ struct LiveValidator {
 impl LiveValidator {
     const TRANSIENT_DEADLINE: Duration = Duration::from_secs(6);
 
-    fn start(source: Source, stop: Arc<AtomicBool>) -> Self {
+    fn start(source: Source, stop: Arc<AtomicBool>) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
             let state = Arc::new(Mutex::new(ValidatorState::default()));
@@ -235,75 +235,82 @@ impl LiveValidator {
                 let state = state.clone();
                 let cancel = cancel.clone();
                 let done = done.clone();
-                std::thread::Builder::new()
-                    .name("podetelar-source-validate".into())
-                    .spawn(move || {
-                        let mut tracker = ValidationTracker::new(Self::TRANSIENT_DEADLINE);
-                        let (lock, wake) = &*done;
-                        loop {
-                            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                            if *guard
-                                || cancel.load(Ordering::Acquire)
-                                || stop.load(Ordering::Acquire)
-                            {
-                                break;
-                            }
-                            let (guard, _) = wake
-                                .wait_timeout(guard, Duration::from_millis(500))
-                                .unwrap_or_else(|p| p.into_inner());
-                            if *guard
-                                || cancel.load(Ordering::Acquire)
-                                || stop.load(Ordering::Acquire)
-                            {
-                                break;
-                            }
-                            drop(guard);
-                            let probe_started = Instant::now();
-                            let cancelled =
-                                || cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
-                            let outcome =
-                                sources::validate_live_cancellable(&source, Some(&cancelled));
-                            if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let result =
-                                tracker.record_probe(outcome, probe_started, Instant::now());
-                            if let Ok(mut shared) = state.lock() {
-                                shared.transient_since = tracker.transient_since;
-                                if let Err(err) = result {
-                                    shared.error = Some(err.to_string());
+                Some(
+                    std::thread::Builder::new()
+                        .name("podetelar-source-validate".into())
+                        .spawn(move || {
+                            let mut tracker = ValidationTracker::new(Self::TRANSIENT_DEADLINE);
+                            let (lock, wake) = &*done;
+                            loop {
+                                let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                                if *guard
+                                    || cancel.load(Ordering::Acquire)
+                                    || stop.load(Ordering::Acquire)
+                                {
                                     break;
                                 }
-                            } else if result.is_err() {
-                                break;
+                                let (guard, _) = wake
+                                    .wait_timeout(guard, Duration::from_millis(500))
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if *guard
+                                    || cancel.load(Ordering::Acquire)
+                                    || stop.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                drop(guard);
+                                let probe_started = Instant::now();
+                                let cancelled = || {
+                                    cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire)
+                                };
+                                let outcome =
+                                    sources::validate_live_cancellable(&source, Some(&cancelled));
+                                if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let result =
+                                    tracker.record_probe(outcome, probe_started, Instant::now());
+                                if let Ok(mut shared) = state.lock() {
+                                    shared.transient_since = tracker.transient_since;
+                                    if let Err(err) = result {
+                                        shared.error = Some(err.to_string());
+                                        break;
+                                    }
+                                } else if result.is_err() {
+                                    break;
+                                }
                             }
-                        }
-                    })
-                    .ok()
+                        })
+                        .context("Could not start capture source validation.")?,
+                )
             } else {
                 None
             };
-            Self {
+            Ok(Self {
                 state,
                 cancel,
                 done,
                 worker,
-            }
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = stop;
-            Self {
+            Ok(Self {
                 source,
                 tracker: ValidationTracker::new(Self::TRANSIENT_DEADLINE),
-            }
+            })
         }
     }
 
     fn check(&mut self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            if let Ok(shared) = self.state.lock() {
+            {
+                let shared = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Capture validation stopped."))?;
                 if let Some(message) = shared.error.as_ref() {
                     bail!("{message}");
                 }
@@ -773,7 +780,7 @@ impl Encoding {
         let mut reported_frames = 0;
         let mut waiting_for_key = true;
         let mut last_key_request = Instant::now() - Duration::from_secs(1);
-        let mut validator = LiveValidator::start(self.capture.clone(), stop.clone());
+        let mut validator = LiveValidator::start(self.capture.clone(), stop.clone())?;
         while !stop.load(Ordering::Acquire) {
             self.check_bus()?;
             if let Some(sample) = self.preview_sink.try_pull_sample(gst::ClockTime::ZERO)

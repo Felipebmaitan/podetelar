@@ -86,7 +86,7 @@ pub fn applications_cancellable(cancel: Option<&dyn Fn() -> bool>) -> Result<Vec
 
 struct Pipeline {
     #[cfg(target_os = "macos")]
-    _capture: crate::macos::Capture,
+    capture: crate::macos::Capture,
     pipeline: gst::Pipeline,
     sink: AppSink,
     #[cfg(windows)]
@@ -169,6 +169,7 @@ impl Pipeline {
         );
         let mut request = serde_json::json!({
             "action": "audio",
+            "audioControl": true,
             "exclusions": exclusions,
             "ownerPid": std::process::id(),
         });
@@ -210,7 +211,7 @@ impl Pipeline {
         let active = Self {
             pipeline,
             sink,
-            _capture: capture,
+            capture,
         };
         active.pipeline.set_state(gst::State::Playing)?;
         Ok(active)
@@ -304,6 +305,8 @@ pub fn run(
         // WebRTC's direct audio source accepts 10 ms stereo blocks. A buffered
         // source would generate RTP silence even without captured audio.
         const STEREO_BLOCK: usize = 960;
+        #[cfg(target_os = "macos")]
+        let mut generation = 0;
         let mut pending_pcm = Vec::new();
         let mut meter = Meter::default();
         let mut window = Instant::now();
@@ -334,10 +337,26 @@ pub fn run(
                 refresh = Instant::now();
             }
             pipeline.check()?;
-            let Some(sample) = pipeline
+            let sample = pipeline
                 .sink
-                .try_pull_sample(gst::ClockTime::from_mseconds(50))
-            else {
+                .try_pull_sample(gst::ClockTime::from_mseconds(50));
+            #[cfg(target_os = "macos")]
+            {
+                let (current, applications) = pipeline.capture.audio_inventory();
+                if current != generation {
+                    pending_pcm.clear();
+                    if let Some(source) = &source {
+                        source.clear_buffer();
+                    }
+                    generation = current;
+                    counters.applications = applications;
+                    // A muted retry is alive but intentionally emits no PCM.
+                    if applications == 0 {
+                        last_frame = Instant::now();
+                    }
+                }
+            }
+            let Some(sample) = sample else {
                 ensure!(
                     last_frame.elapsed() < Duration::from_secs(3),
                     "Application audio stopped producing samples."
@@ -356,6 +375,10 @@ pub fn run(
                 continue;
             }
             let buffer = sample.buffer().context("Missing audio samples.")?;
+            #[cfg(target_os = "macos")]
+            if buffer.offset() != generation {
+                continue;
+            }
             if let Some(age) = pipeline
                 .pipeline
                 .current_running_time()
@@ -406,6 +429,10 @@ pub fn run(
                 let mut blocks = pending_pcm.chunks_exact(STEREO_BLOCK);
                 tokio::runtime::Handle::current().block_on(async {
                     for block in &mut blocks {
+                        #[cfg(target_os = "macos")]
+                        if pipeline.capture.audio_inventory().0 != generation {
+                            break;
+                        }
                         if stop.load(Ordering::Acquire)
                             || screen_demand
                                 .as_ref()

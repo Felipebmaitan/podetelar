@@ -1663,19 +1663,12 @@ const DISCOVERY_UNAVAILABLE_ERROR: &str =
 struct DiscoveryOutput {
     sources: sources::Discovery,
     encoders: Vec<Encoder>,
-    applications: Option<Result<Vec<audio::Application>>>,
 }
 
-fn run_discovery_with<D, E, A>(
-    cancel: &AtomicBool,
-    discover: D,
-    encoders: E,
-    applications: A,
-) -> DiscoveryOutput
+fn run_discovery_with<D, E>(cancel: &AtomicBool, discover: D, encoders: E) -> DiscoveryOutput
 where
     D: FnOnce(&AtomicBool) -> sources::Discovery,
     E: FnOnce() -> Vec<Encoder>,
-    A: FnOnce(&AtomicBool) -> Result<Vec<audio::Application>>,
 {
     let sources = discover(cancel);
     let encoders = if cancel.load(Ordering::Acquire) {
@@ -1683,16 +1676,64 @@ where
     } else {
         encoders()
     };
-    let query_apps = !cancel.load(Ordering::Acquire)
-        && match &sources {
-            sources::Discovery::Available(list) => !cfg!(target_os = "macos") || !list.is_empty(),
-            sources::Discovery::PermissionDenied | sources::Discovery::Unavailable => false,
-        };
-    let applications = query_apps.then(|| applications(cancel));
-    DiscoveryOutput {
-        sources,
-        encoders,
-        applications,
+    DiscoveryOutput { sources, encoders }
+}
+
+// Never hold an available video catalog behind WASAPI or ScreenCaptureKit audio.
+#[derive(Default)]
+struct AudioDiscovery {
+    job: Option<JoinHandle<Result<Vec<audio::Application>>>>,
+    requested: bool,
+    retry_at: Option<Instant>,
+    failures: u32,
+}
+
+impl AudioDiscovery {
+    fn tick(&mut self, shutdown: &Arc<Shutdown>, now: Instant) {
+        if !self.requested
+            || shutdown.requested.load(Ordering::Acquire)
+            || self.job.is_some()
+            || self.retry_at.is_some_and(|at| now < at)
+        {
+            return;
+        }
+        self.requested = false;
+        self.retry_at = None;
+        let shutdown = shutdown.clone();
+        self.job = Some(tokio::task::spawn_blocking(move || {
+            let cancelled = || shutdown.requested.load(Ordering::Acquire);
+            audio::applications_cancellable(Some(&cancelled))
+        }));
+    }
+
+    fn complete(
+        &mut self,
+        result: Result<Vec<audio::Application>>,
+        snapshot: &Arc<Mutex<Snapshot>>,
+        now: Instant,
+    ) {
+        const ERROR: &str = "Audio application discovery is unavailable. Video remains available.";
+        match result {
+            Ok(apps) => {
+                self.failures = 0;
+                update(snapshot, |state| {
+                    state.applications = apps;
+                    if state.error == ERROR {
+                        state.error.clear();
+                    }
+                });
+            }
+            Err(_) => {
+                self.requested = true;
+                self.retry_at = Some(now + Duration::from_secs((1 << self.failures).min(10)));
+                self.failures = (self.failures + 1).min(4);
+                update(snapshot, |state| {
+                    if state.error.is_empty() {
+                        state.error = ERROR.into();
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -1701,7 +1742,7 @@ struct SourceDiscovery {
     queued: bool,
     retry_at: Option<Instant>,
     unavailable_backoff: Duration,
-    initial: bool,
+    audio: AudioDiscovery,
 }
 
 impl SourceDiscovery {
@@ -1711,7 +1752,7 @@ impl SourceDiscovery {
             queued: false,
             retry_at: None,
             unavailable_backoff: Duration::from_secs(1),
-            initial: true,
+            audio: AudioDiscovery::default(),
         }
     }
 
@@ -1741,10 +1782,6 @@ impl SourceDiscovery {
                     sources::discover_cancellable(Some(&cancelled))
                 },
                 crate::encoding::encoders,
-                |cancel| {
-                    let cancelled = || cancel.load(Ordering::Acquire);
-                    audio::applications_cancellable(Some(&cancelled))
-                },
             )
         }));
     }
@@ -1761,10 +1798,11 @@ impl SourceDiscovery {
             self.retry_at = None;
             return;
         }
-        let initial = self.initial;
-        self.initial = false;
         match output.sources {
+            sources::Discovery::Cancelled => {}
+
             sources::Discovery::Available(list) => {
+                self.audio.requested = !cfg!(target_os = "macos") || !list.is_empty();
                 self.unavailable_backoff = Duration::from_secs(1);
                 self.retry_at = None;
                 update(snapshot, |state| {
@@ -1774,22 +1812,15 @@ impl SourceDiscovery {
                     if state.error == DISCOVERY_UNAVAILABLE_ERROR {
                         state.error.clear();
                     }
-                    match output.applications {
-                        Some(Ok(applications)) => state.applications = applications,
-                        Some(Err(_)) if initial => {
-                            state.error =
-                                "Audio application discovery is unavailable. Video remains available."
-                                    .into();
-                        }
-                        _ => {}
-                    }
                 });
             }
             sources::Discovery::PermissionDenied => {
+                self.audio = AudioDiscovery::default();
                 self.unavailable_backoff = Duration::from_secs(1);
                 self.retry_at = Some(now + Duration::from_millis(500));
                 update(snapshot, |state| {
                     state.sources.clear();
+                    state.applications.clear();
                     state.encoders = output.encoders;
                     state.screen_recording_warning = true;
                     if state.error == DISCOVERY_UNAVAILABLE_ERROR {
@@ -1813,6 +1844,7 @@ impl SourceDiscovery {
     }
 
     fn tick(&mut self, shutdown: &Arc<Shutdown>, now: Instant) {
+        self.audio.tick(shutdown, now);
         if self.job.is_none() && !shutdown.requested.load(Ordering::Acquire) {
             if let Some(at) = self.retry_at {
                 if now >= at {
@@ -1884,6 +1916,18 @@ async fn worker(
                     source_discovery.apply(output, &snapshot, &shutdown, Instant::now());
                 }
                 source_discovery.tick(&shutdown, Instant::now());
+                continue;
+            }
+            finished = async {
+                match &mut source_discovery.audio.job {
+                    Some(job) => job.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                source_discovery.audio.job = None;
+                if !shutdown.requested.load(Ordering::Acquire) {
+                    source_discovery.audio.complete(finished.context("Audio discovery stopped.").and_then(|value| value), &snapshot, Instant::now());
+                }
                 continue;
             }
             _ = tick.tick() => {
@@ -2630,7 +2674,6 @@ mod tests {
                 &shutdown.requested,
                 |_| sources::Discovery::PermissionDenied,
                 Vec::new,
-                |_| unreachable!("audio apps skipped while permission denied"),
             ),
             &snapshot,
             &shutdown,
@@ -2649,7 +2692,6 @@ mod tests {
                 &shutdown.requested,
                 |_| sources::Discovery::Unavailable,
                 Vec::new,
-                |_| unreachable!("audio apps skipped when discovery unavailable"),
             ),
             &snapshot,
             &shutdown,
@@ -2676,7 +2718,6 @@ mod tests {
                 &shutdown.requested,
                 |_| sources::Discovery::Unavailable,
                 Vec::new,
-                |_| Ok(Vec::new()),
             ),
             &snapshot,
             &shutdown,
@@ -2691,12 +2732,6 @@ mod tests {
                 &shutdown.requested,
                 |_| sources::Discovery::Available(vec![sources::fixture()]),
                 Vec::new,
-                |_| {
-                    Ok(vec![audio::Application {
-                        id: "com.example.player".into(),
-                        label: "Player".into(),
-                    }])
-                },
             ),
             &snapshot,
             &shutdown,
@@ -2708,9 +2743,26 @@ mod tests {
             assert!(state.error.is_empty());
             assert_eq!(state.sources.len(), 1);
             assert_eq!(state.sources[0].id, "fixture");
-            assert_eq!(state.applications.len(), 1);
-            assert_eq!(state.applications[0].id, "com.example.player");
+            assert!(state.applications.is_empty());
         }
+        assert!(discovery.audio.requested);
+        discovery
+            .audio
+            .complete(Err(anyhow::anyhow!("timeout")), &snapshot, now);
+        assert_eq!(discovery.audio.retry_at, Some(now + Duration::from_secs(1)));
+        assert!(!snapshot.lock().unwrap().screen_recording_warning);
+        discovery.audio.complete(
+            Ok(vec![audio::Application {
+                id: "com.example.player".into(),
+                label: "Player".into(),
+            }]),
+            &snapshot,
+            now,
+        );
+        assert_eq!(
+            snapshot.lock().unwrap().applications[0].id,
+            "com.example.player"
+        );
         assert_eq!(discovery.retry_at, None);
         assert_eq!(discovery.unavailable_backoff, Duration::from_secs(1));
     }
@@ -2733,7 +2785,6 @@ mod tests {
                     sources::Discovery::Available(vec![sources::fixture()])
                 },
                 Vec::new,
-                |_| unreachable!("audio discovery must not run after shutdown cancellation"),
             )
         });
         let started = Instant::now();

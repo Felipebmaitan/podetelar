@@ -992,17 +992,18 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
             && request.reconfigure_after_seconds.is_some() == request.next_quality.is_some(),
         "Choose one complete fixture transition."
     );
-    let camera = request
-        .camera_id
-        .as_ref()
-        .map(|id| {
-            sources::camera::enumerate()
+    let camera = if let Some(id) = &request.camera_id {
+        Some(
+            sources::camera::discover()
+                .await?
                 .into_iter()
                 .find(|device| device.info.id == *id)
                 .context("Fixture camera is unavailable.")?
-                .source(request.quality)
-        })
-        .transpose()?;
+                .source(request.quality)?,
+        )
+    } else {
+        None
+    };
     let admission =
         admission::Admission::join(&request.invitation_url, &request.display_name).await?;
     let access = admission.media_access().await?;

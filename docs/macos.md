@@ -27,8 +27,12 @@ has a nested application bundle so macOS can identify its window and permissions
 independently of the outer update/link host. Launch Services
 routes `podetelar://` invitations through the app host and the authenticated
 local activation bridge. Screen sharing and screen subscriptions use explicit
-controls. Live cameras are subscribed automatically when the hardware and watching
-allowance permit. Grant Screen & System Audio Recording permission
+controls. Use **Share camera** in the room dock to share your default camera, or
+open **Camera settings** to pick a device and see a mirrored local preview.
+Allow camera access when macOS asks. If you previously denied it, enable
+PodeTelar under **System Settings → Privacy & Security → Camera**, then try
+again. Camera sharing sends video only. Live cameras are subscribed
+automatically when the hardware and watching allowance permit. Grant Screen & System Audio Recording permission
 to PodeTelar when macOS requests it, then refresh sources. Capture never opens a
 microphone. Desktop audio excludes PodeTelar and Discord; application/window audio
 uses ScreenCaptureKit filters. Exclusion, actual output and physical A/V timing

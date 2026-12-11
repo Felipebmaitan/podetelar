@@ -191,6 +191,7 @@ pub struct Snapshot {
     pub cameras: Vec<camera::Info>,
     pub refreshing_cameras: bool,
     pub cameras_ready: bool,
+    pub camera_error: String,
     pub encoders: Vec<Encoder>,
     pub metrics: Metrics,
     pub audio: audio::Metrics,
@@ -228,6 +229,7 @@ impl Default for Snapshot {
             cameras: Vec::new(),
             refreshing_cameras: false,
             cameras_ready: false,
+            camera_error: String::new(),
             encoders: Vec::new(),
             metrics: Metrics::default(),
             audio: audio::Metrics::default(),
@@ -1650,13 +1652,23 @@ async fn worker(
     let _ = gstreamer::Plugin::load_by_name("mediafoundation");
     let mut sources = sources::enumerate();
     let mut cameras: Vec<camera::Device> = Vec::new();
-    let mut camera_discovery: Option<JoinHandle<Vec<camera::Device>>> = None;
-    let publish_cameras = |cameras: &[camera::Device]| {
+    let mut camera_discovery: Option<JoinHandle<Result<Vec<camera::Device>>>> = None;
+    let publish_cameras = |result: Result<Vec<camera::Device>>| {
         update(&snapshot, |state| {
-            state.cameras = cameras.iter().map(|device| device.info.clone()).collect();
+            match &result {
+                Ok(cameras) => {
+                    state.cameras = cameras.iter().map(|device| device.info.clone()).collect();
+                    state.camera_error.clear();
+                }
+                Err(error) => {
+                    state.cameras.clear();
+                    state.camera_error = error.to_string();
+                }
+            }
             state.refreshing_cameras = false;
             state.cameras_ready = true;
         });
+        result
     };
     let encoders = crate::encoding::encoders();
     let applications = audio::applications();
@@ -1693,8 +1705,7 @@ async fn worker(
                 if camera_discovery.as_ref().is_some_and(JoinHandle::is_finished)
                     && let Some(job) = camera_discovery.take()
                 {
-                    cameras = job.await.unwrap_or_default();
-                    publish_cameras(&cameras);
+                    cameras = publish_cameras(job.await.context("Camera discovery stopped.").and_then(|result| result)).unwrap_or_default();
                 }
                 if probe.as_ref().is_some_and(|job|job.is_finished()) && let Some(job)=probe.take() {
                         let mut result=job.finish().await.unwrap_or_else(|_|crate::network::Capacity{error:"Connection measurement unavailable. Try again in Advanced.".into(),..Default::default()});
@@ -1753,13 +1764,13 @@ async fn worker(
         }
         if let Command::RefreshCameras { preview_release } = command {
             if camera::available() && camera_discovery.is_none() && streams.camera.is_none() {
-                camera_discovery = Some(tokio::task::spawn_blocking(move || {
-                    if let Some(release) = preview_release
-                        && release.wait(&AtomicBool::new(false)).is_err()
-                    {
-                        return Vec::new();
+                camera_discovery = Some(tokio::spawn(async move {
+                    if let Some(release) = preview_release {
+                        tokio::task::spawn_blocking(move || release.wait(&AtomicBool::new(false)))
+                            .await
+                            .context("Camera preview worker stopped.")??;
                     }
-                    camera::enumerate()
+                    camera::discover().await
                 }));
             } else if camera_discovery.is_none() {
                 update(&snapshot, |state| state.refreshing_cameras = false);
@@ -1875,24 +1886,36 @@ async fn worker(
                                 .or_else(|| encoders.first())
                                 .context("Choose an available hardware encoder.")?
                                 .clone();
-                            if camera_discovery.is_some()
+                            if cfg!(target_os = "macos")
+                                || camera_discovery.is_some()
                                 || device_id.is_empty()
                                 || !cameras.iter().any(|device| device.info.id == device_id)
                             {
-                                let job = camera_discovery.take().unwrap_or_else(|| {
-                                    tokio::task::spawn_blocking(camera::enumerate)
-                                });
-                                cameras = job.await.unwrap_or_default();
-                                publish_cameras(&cameras);
+                                let mut job = camera_discovery
+                                    .take()
+                                    .unwrap_or_else(|| tokio::spawn(camera::discover()));
+                                let cancelled = async {
+                                    while !stop.load(Ordering::Acquire) {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                };
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = cancelled => {
+                                        job.abort();
+                                        update(&snapshot, |state| state.refreshing_cameras = false);
+                                        anyhow::bail!("Capture request was cancelled.");
+                                    }
+                                    result = &mut job => result.context("Camera discovery stopped.").and_then(|result| result),
+                                };
+                                cameras = publish_cameras(result)?;
                             }
                             anyhow::ensure!(
                                 !stop.load(Ordering::Acquire),
                                 "Capture request was cancelled."
                             );
                             let device = if device_id.is_empty() {
-                                cameras.first().context(
-                                    "No camera found. Check Windows camera permissions and refresh.",
-                                )?
+                                cameras.first().context(camera::NO_CAMERA)?
                             } else {
                                 cameras
                                     .iter()
@@ -2057,7 +2080,9 @@ async fn worker(
                 Command::MeasureConnection => {
                     let joined = session.as_ref().context("Join a room first.")?;
                     probe = joined.start_connection_test();
-                    update(&snapshot, |state| state.testing_connection = probe.is_some());
+                    update(&snapshot, |state| {
+                        state.testing_connection = probe.is_some()
+                    });
                 }
                 Command::Watch { id, kind, enabled } => {
                     session.as_ref().context("Join a room first.")?;

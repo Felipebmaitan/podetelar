@@ -142,7 +142,7 @@ fn enumerate_now() -> Vec<Source> {
         .collect()
 }
 pub fn validate(source: &Source) -> bool {
-    matches!(source.target, Target::Pattern)
+    matches!(source.target, Target::Pattern | Target::Camera(_))
         || enumerate().iter().any(|s| {
             s.info.id == source.info.id
                 && match (&s.target, &source.target) {
@@ -185,13 +185,7 @@ impl Capture {
             .context("Missing macOS media input.")?
             .downcast::<AppSrc>()
             .map_err(|_| anyhow::anyhow!("Invalid macOS media input."))?;
-        source.set_caps(Some(&caps));
-        source.set_format(gst::Format::Time);
-        source.set_property("is-live", true);
-        source.set_property("do-timestamp", true);
-        source.set_property("block", false);
-        source.set_property("max-buffers", 2_u64);
-        source.set_property_from_str("leaky-type", "downstream");
+        configure_appsrc(&source, &caps);
         let mut child = spawn(action, &request)?;
         let mut output = child
             .stdout
@@ -225,23 +219,45 @@ impl Capture {
         })
     }
 }
+
+pub(crate) fn configure_appsrc(source: &AppSrc, caps: &gst::Caps) {
+    source.set_caps(Some(caps));
+    source.set_format(gst::Format::Time);
+    source.set_property("is-live", true);
+    source.set_property("do-timestamp", true);
+    source.set_property("block", false);
+    source.set_property("max-buffers", 2_u64);
+    source.set_property_from_str("leaky-type", "downstream");
+}
+
+pub(crate) enum VideoCapture {
+    Screen {
+        _capture: Capture,
+    },
+    Camera {
+        _capture: crate::sources::camera::macos::Capture,
+    },
+}
+
 pub fn video(
     pipeline: &gst::Pipeline,
     source: &Source,
     width: u32,
     height: u32,
     fps: u32,
-) -> Result<Option<Capture>> {
-    if matches!(source.target, Target::Pattern) {
-        return Ok(None);
-    }
-    let (kind, id) = match source.target {
-        Target::Window { handle, .. } => ("window", handle),
-        Target::Monitor(id) => ("monitor", id),
-        Target::Pattern => unreachable!(),
+) -> Result<Option<VideoCapture>> {
+    let (kind, id) = match &source.target {
+        Target::Window { handle, .. } => ("window", *handle),
+        Target::Monitor(id) => ("monitor", *id),
+        Target::Pattern => return Ok(None),
+        Target::Camera(input) => {
+            let capture =
+                crate::sources::camera::macos::Capture::start(pipeline, &source.info, input)?;
+            return Ok(Some(VideoCapture::Camera { _capture: capture }));
+        }
     };
     let size = width as usize * height as usize * 4;
-    Ok(Some(Capture::attach(
+    let capture = Capture::attach(
         pipeline,
         "capture",
         "video",
@@ -254,7 +270,8 @@ pub fn video(
             .build(),
         size,
         Some(size),
-    )?))
+    )?;
+    Ok(Some(VideoCapture::Screen { _capture: capture }))
 }
 pub fn input(source: &Source) -> Result<gst::Element> {
     if matches!(source.target, Target::Pattern) {

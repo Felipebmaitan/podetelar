@@ -3086,7 +3086,7 @@ impl PublisherUi {
     }
 
     fn can_start_camera(&self, state: &Snapshot) -> bool {
-        cfg!(windows)
+        camera::SUPPORTED
             && state.connection == "connected"
             && !state.busy
             && !state.refreshing_cameras
@@ -3197,8 +3197,8 @@ impl PublisherUi {
                                             self.start_camera();
                                         }
                                     }
-                                    camera_action.on_disabled_hover_text(tr(if !cfg!(windows) {
-                                        "Camera sharing is available on Windows."
+                                    camera_action.on_disabled_hover_text(tr(if !camera::SUPPORTED {
+                                        "Camera sharing is unavailable on this platform."
                                     } else if state.encoders.is_empty() {
                                         "No supported hardware encoder was found. You can still watch compatible streams."
                                     } else if state.refreshing_cameras {
@@ -3221,7 +3221,7 @@ impl PublisherUi {
                                             || (setup == SharingSetup::Camera && self.sharing_setup == Some(SharingSetup::CameraAdvanced));
                                         self.clear_picker();
                                         self.sharing_setup = (!was_open).then_some(setup);
-                                        if self.sharing_setup == Some(SharingSetup::Camera) && cfg!(windows) && !camera_live {
+                                        if self.sharing_setup == Some(SharingSetup::Camera) && camera::SUPPORTED && !camera_live {
                                             self.refresh_cameras();
                                         }
                                     }
@@ -3304,7 +3304,7 @@ impl PublisherUi {
                             self.sharing_setup = None;
                             self.clear_picker();
                         }
-                        if (screen || cfg!(windows))
+                        if (screen || camera::SUPPORTED)
                             && ui
                                 .add(
                                     egui::Button::new(skin::strong(
@@ -3363,7 +3363,7 @@ impl PublisherUi {
         let preview = if !refresh
             && self.sharing_setup == Some(SharingSetup::Camera)
             && setup == SharingSetup::Camera
-            && cfg!(windows)
+            && camera::SUPPORTED
             && !state.camera_sharing
             && !state.camera_pending
             && !self.controller.cameras_refreshing()
@@ -3392,8 +3392,8 @@ impl PublisherUi {
     }
 
     fn camera_setup_fields(&mut self, ui: &mut egui::Ui, state: &Snapshot) -> bool {
-        if !cfg!(windows) {
-            ui.label(tr("Camera sharing is available on Windows."));
+        if !camera::SUPPORTED {
+            ui.label(tr("Camera sharing is unavailable on this platform."));
             return false;
         }
         let camera_live = state.camera_sharing || state.camera_pending;
@@ -3406,9 +3406,11 @@ impl PublisherUi {
             });
         }
         if state.cameras_ready && state.cameras.is_empty() && !state.refreshing_cameras {
-            ui.label(tr(
-                "No camera found. Check Windows camera permissions and refresh.",
-            ));
+            ui.label(tr(if state.camera_error.is_empty() {
+                camera::NO_CAMERA
+            } else {
+                &state.camera_error
+            }));
         }
         let refresh = ui
             .add_enabled_ui(!camera_live && !state.refreshing_cameras, |ui| {
@@ -6067,7 +6069,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn camera_dock_starts_the_default_without_opening_settings() {
         let mut app = app();
         let state = Snapshot {

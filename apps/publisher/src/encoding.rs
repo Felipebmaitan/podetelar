@@ -103,7 +103,7 @@ impl CameraFeed {
 // Owns the native pipeline. Every return/error path transitions it to NULL.
 pub struct Encoding {
     #[cfg(target_os = "macos")]
-    _capture: Option<crate::macos::Capture>,
+    _capture: Option<crate::macos::VideoCapture>,
     pipeline: gst::Pipeline,
     sink: AppSink,
     encoder: gst::Element,
@@ -265,9 +265,23 @@ impl Encoding {
             mode.fps
         );
         #[cfg(target_os = "macos")]
+        let (cadence, camera_view) = if source.is_camera() {
+            (
+                "videorate max-duplication-time=100000000".to_owned(),
+                " raw. ! queue name=camera_view_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=RGBA,width=640,height=360 ! appsink name=camera_view max-buffers=1 drop=true sync=false async=false wait-on-eos=false enable-last-sample=false",
+            )
+        } else {
+            (
+                format!(
+                    "imagefreeze is-live=true allow-replace=true ! videorate drop-only=true max-rate={}",
+                    mode.fps
+                ),
+                "",
+            )
+        };
+        #[cfg(target_os = "macos")]
         let processing = format!(
-            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! imagefreeze is-live=true allow-replace=true ! videorate drop-only=true max-rate={} ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=NV12,width={},height={},framerate={}/1 ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} max-keyframe-interval={} realtime=true allow-frame-reordering=false ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoscale add-borders=true ! video/x-raw,width=960,height=540 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false",
-            mode.fps,
+            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {cadence} ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=NV12,width={},height={},framerate={}/1 ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} max-keyframe-interval={} realtime=true allow-frame-reordering=false ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoscale add-borders=true ! video/x-raw,width=960,height=540 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
             mode.width,
             mode.height,
             mode.fps,
@@ -511,7 +525,10 @@ impl Encoding {
         }
 
         #[cfg(target_os = "macos")]
-        if !matches!(self.capture.target, Target::Pattern) {
+        if matches!(
+            self.capture.target,
+            Target::Window { .. } | Target::Monitor(_)
+        ) {
             let actual = crate::macos::enumerate()
                 .into_iter()
                 .find(|source| source.info.id == self.capture.info.id)

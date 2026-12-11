@@ -148,11 +148,15 @@ impl Client {
                                     #[derive(Deserialize)]struct Issued{token:String,account:Account}
                                     if let Ok(bytes)=checked(response).await&&let Ok(issued)=serde_json::from_slice::<Issued>(&bytes)&&valid_token(&issued.token){
                                         let issued_credential = Credential { server: server.clone(), token: issued.token };
-                                        let committed = shared.lock().is_ok_and(|mut state| {
+                                        let active = shared.lock().is_ok_and(|state| {
+                                            state.attempt_generation == *generation && !stopped.load(Ordering::Acquire)
+                                        });
+                                        let saved = if active { Some(save(&issued_credential)) } else { None };
+                                        let committed = active && shared.lock().is_ok_and(|mut state| {
                                             if state.attempt_generation != *generation || stopped.load(Ordering::Acquire) {
                                                 return false;
                                             }
-                                            if save(&issued_credential).is_err() {
+                                            if saved.as_ref().is_some_and(Result::is_err) {
                                                 state.error = "Discord connected for this run, but the remembered login could not be saved locally.".into();
                                             }
                                             state.account = Some(issued.account);
@@ -164,6 +168,9 @@ impl Client {
                                         if committed {
                                             credential = Some(issued_credential);
                                         } else {
+                                            if saved.is_some_and(|result| result.is_ok()) {
+                                                let _ = remove(&issued_credential);
+                                            }
                                             let _ = issued_credential
                                                 .authorize(http.post(format!("{server}/api/auth/logout")))
                                                 .header("Origin", &server)
@@ -275,41 +282,47 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 #[cfg(windows)]
-struct CredentialLock(windows::Win32::Foundation::HANDLE);
+struct CredentialLock(std::fs::File);
 #[cfg(windows)]
 impl CredentialLock {
     fn acquire(server: &str) -> Result<Self> {
-        use windows::{
-            Win32::{
-                Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
-                System::Threading::{CreateMutexW, WaitForSingleObject},
-            },
-            core::HSTRING,
-        };
-        let name = HSTRING::from(format!(
-            "Local\\PodeTelarDiscordCredentialV1-{:x}",
+        let dir = crate::settings::app_dir()
+            .map(|dir| dir.join("credentials"))
+            .context("OS credential storage lock unavailable.")?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| anyhow::anyhow!("Could not prepare OS credential lock."))?;
+        let path = dir.join(format!(
+            "discord-{:x}.lock",
             Sha256::digest(server.as_bytes())
         ));
-        let handle = unsafe { CreateMutexW(None, false, &name) }
-            .map_err(|_| anyhow::anyhow!("Could not lock OS credential storage."))?;
-        let wait = unsafe { WaitForSingleObject(handle, 5_000) };
-        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            unsafe {
-                let _ = CloseHandle(handle);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| anyhow::anyhow!("Could not open OS credential lock."))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        anyhow::bail!("Timed out waiting for OS credential storage.");
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(std::fs::TryLockError::Error(_)) => {
+                    anyhow::bail!("Could not lock OS credential storage.");
+                }
             }
-            anyhow::bail!("Timed out waiting for OS credential storage.");
         }
-        Ok(Self(handle))
     }
 }
 #[cfg(windows)]
 impl Drop for CredentialLock {
     fn drop(&mut self) {
-        use windows::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
-        unsafe {
-            let _ = ReleaseMutex(self.0);
-            let _ = CloseHandle(self.0);
-        }
+        let _ = self.0.unlock();
     }
 }
 #[cfg(windows)]
@@ -410,13 +423,22 @@ mod unix_store {
     }
 
     fn lock_dir(fd: RawFd) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 return Ok(());
             }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                anyhow::bail!("Could not lock local credential storage.");
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EWOULDBLOCK) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        anyhow::bail!("Timed out waiting for local credential storage.");
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                }
+                _ => anyhow::bail!("Could not lock local credential storage."),
             }
         }
     }

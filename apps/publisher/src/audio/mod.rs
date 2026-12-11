@@ -352,9 +352,9 @@ pub fn run(
                     counters.applications = applications.unwrap_or_default();
                     last_frame = Instant::now();
                 }
-                // Muted recovery is bounded by the helper's own wall-clock
-                // deadline and retry limit. A valid empty mix still has PCM.
-                if applications.is_none() {
+                // Muted retries and empty inventories have a bounded control
+                // heartbeat. Neither requires PCM from an inactive source.
+                if generation != 0 && applications.unwrap_or_default() == 0 {
                     ensure!(
                         last_frame.elapsed() < Duration::from_secs(5),
                         "Audio refresh timed out."

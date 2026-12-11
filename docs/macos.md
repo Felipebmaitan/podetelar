@@ -46,9 +46,9 @@ transitions that preserve the window ID keeps the share alive while fitting
 resized frames into the negotiated stream (apps that replace the window with a
 separate fullscreen presentation window, such as Keynote or PowerPoint, are not
 followed automatically). Capture never opens a
-microphone. Desktop audio uses CoreAudio’s active output process list and
+microphone. Audio capture uses CoreAudio’s active output process list and
 excludes PodeTelar, Discord, and their child processes. Without a readable
-process list, the desktop mix stays silent. Window audio uses ScreenCaptureKit
+process list, sharing continues without audio. Window audio uses ScreenCaptureKit
 filters and includes eligible descendants of the shared window. When a process has launchd as its
 parent, PodeTelar checks the user’s launchd job list to distinguish a managed
 job from a helper left behind by an exited application. Unverifiable processes

@@ -323,7 +323,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         interrupted = false
         restarting = true
         samples.sync { deliveredFrame = false }
-        try await start(request)
+        do {
+            try await start(request)
+        } catch let error as NSError where error.domain == SCStreamErrorDomain && error.code == -3805 {
+            // The replacement stream can itself be interrupted while the
+            // window finishes restoring. Charge this to the same retry budget.
+            interrupted = true
+            if restarts >= 3 { throw error }
+        }
     }
 
     private var deliveredFrame = false
@@ -382,7 +389,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 for row in 0..<height { data.append(base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self), count: width * 4) }
             }
         } else if type == .audio && audio {
-            if muted || (resumeAfter.isValid && !(sample.presentationTimeStamp >= resumeAfter)) { return }
+            if muted || emptyMix || (resumeAfter.isValid && !(sample.presentationTimeStamp >= resumeAfter)) { return }
             // ScreenCaptureKit supplies 48 kHz planar Float32. Interleave S16 stereo
             // for the existing transport. Never open a microphone or input device.
             guard let description = sample.formatDescription,
@@ -419,7 +426,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         } else { return }
         guard data.count <= 3840 * 2160 * 4 else { fail() }
-        if audio && emptyMix { data.resetBytes(in: 0..<data.count) }
         if audio && verifying {
             // Bound the hold to a few normal 10 ms packets. Never publish
             // unverified PCM during a slow or stalled inventory query.
@@ -518,9 +524,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         } else {
-            let renderers = try activeRenderers()
             for candidate in content.applications {
-                if let identity = eligibleIdentity(candidate), renderers.contains(identity) {
+                if let identity = eligibleIdentity(candidate) {
                     chosenApps.append(candidate)
                     chosenIdentities.append(identity)
                 }
@@ -530,7 +535,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
            !chosenIdentities.contains(ProcessIdentity(pid: pid, started: created)) {
             throw InventoryError.incomplete
         }
-        return (SCContentFilter(display: display, including: chosenApps, exceptingWindows: []), chosenIdentities.sorted())
+        // An idle window owner is needed to verify ancestry, but including
+        // idle hosts in the audio filter can capture unrelated helper audio.
+        // An unavailable CoreAudio inventory yields an empty positive filter,
+        // even on the first attempt. The next tick tries the inventory again.
+        let active = (try? activeRenderers()) ?? []
+        let included = zip(chosenApps, chosenIdentities).filter { active.contains($0.1) }
+        let filter = SCContentFilter(display: display, including: included.map { $0.0 }, exceptingWindows: [])
+        return (filter, included.map { $0.1 }.sorted())
     }
     @MainActor func refreshAudio(_ request: Request) async throws {
         guard audio, let stream else { return }
@@ -555,6 +567,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 try await stream.updateContentFilter(filter)
                 audioProcesses = processes
                 setAudioGate(processes.count)
+            } else if processes.isEmpty {
+                // An empty positive filter may produce no samples. Confirm that
+                // inventory is still live without sending synthetic audio.
+                setAudioGate(0)
             } else {
                 samples.sync {
                     verifying = false

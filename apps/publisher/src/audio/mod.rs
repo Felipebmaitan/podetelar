@@ -59,20 +59,27 @@ pub struct SpectralWindow {
 }
 
 pub fn applications() -> Result<Vec<Application>> {
+    applications_cancellable(None)
+}
+
+pub fn applications_cancellable(cancel: Option<&AtomicBool>) -> Result<Vec<Application>> {
     #[cfg(windows)]
     {
+        let _ = cancel;
         let owner = windows::identity(std::process::id())?;
         Ok(windows::inventory()?.applications(owner))
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos::query(
+        crate::macos::query_cancellable(
             "applications",
             serde_json::json!({"action":"applications","ownerPid":std::process::id()}),
+            cancel,
         )
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = cancel;
         bail!("Application audio is unavailable on this platform.")
     }
 }
@@ -471,7 +478,9 @@ impl Meter {
 }
 
 /// Source selection owns audio policy; callers cannot accidentally capture another app.
-pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
+pub fn for_source(source: &crate::sources::Source, exclusions: &[String]) -> Result<Choice> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = exclusions;
     match source.target {
         crate::sources::Target::Monitor(_) => Ok(Choice::Desktop),
         #[cfg(not(target_os = "macos"))]
@@ -502,6 +511,7 @@ pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
                     serde_json::json!({
                         "action": "identity",
                         "id": pid,
+                        "exclusions": exclusions,
                         "ownerPid": std::process::id(),
                     }),
                 )?;

@@ -54,22 +54,6 @@ func bundleInfo(forExecutablePath path: String) -> (bundleId: String?, appName: 
     }
     return (nil, nil)
 }
-func isInProcessTree(_ pid: Int32, rootPid: Int32, rootCreated: UInt64) -> Bool {
-    guard pid > 1, rootPid > 1, rootCreated > 0, var info = processInfo(pid) else { return false }
-    var current = pid
-    var visited = Set<Int32>()
-    for _ in 0..<32 {
-        guard current > 1, visited.insert(current).inserted else { return false }
-        if current == rootPid { return info.started == rootCreated }
-        let parentPid = info.ppid
-        guard parentPid > 1, let parentInfo = processInfo(parentPid), parentInfo.started <= info.started else {
-            return false
-        }
-        current = parentPid
-        info = parentInfo
-    }
-    return false
-}
 func isProtectedIdentifiers(bundleId: String?, name: String?, executableName: String?, exclusions: Set<String>) -> Bool {
     if let raw = bundleId, !raw.isEmpty {
         let lower = raw.lowercased()
@@ -87,58 +71,85 @@ func isProtectedIdentifiers(bundleId: String?, name: String?, executableName: St
     }
     return false
 }
-func isProtectedNode(
+func nodeStatus(
     _ pid: Int32,
     started: UInt64,
     ownerPid: Int32?,
     ownerCreated: UInt64?,
     exclusions: Set<String>,
     appsByPid: [Int32: SCRunningApplication]
-) -> Bool {
-    if pid == ProcessInfo.processInfo.processIdentifier { return true }
-    if let ownerPid, pid == ownerPid, ownerCreated == nil || ownerCreated == started { return true }
-    if let app = appsByPid[pid],
-       isProtectedIdentifiers(bundleId: app.bundleIdentifier, name: app.applicationName, executableName: nil, exclusions: exclusions) {
-        return true
+) -> AncestryStatus {
+    if pid == ProcessInfo.processInfo.processIdentifier { return .protected }
+    if let ownerPid, pid == ownerPid, ownerCreated == nil || ownerCreated == started { return .protected }
+    var identified = false
+    if let app = appsByPid[pid] {
+        if !app.bundleIdentifier.isEmpty || !app.applicationName.isEmpty { identified = true }
+        if isProtectedIdentifiers(bundleId: app.bundleIdentifier, name: app.applicationName, executableName: nil, exclusions: exclusions) {
+            return .protected
+        }
     }
-    if let running = NSRunningApplication(processIdentifier: pid),
-       isProtectedIdentifiers(bundleId: running.bundleIdentifier, name: running.localizedName, executableName: running.executableURL?.lastPathComponent, exclusions: exclusions) {
-        return true
+    if let running = NSRunningApplication(processIdentifier: pid) {
+        if !(running.bundleIdentifier ?? "").isEmpty || !(running.localizedName ?? "").isEmpty || running.executableURL != nil {
+            identified = true
+        }
+        if isProtectedIdentifiers(bundleId: running.bundleIdentifier, name: running.localizedName, executableName: running.executableURL?.lastPathComponent, exclusions: exclusions) {
+            return .protected
+        }
     }
-    if let path = processPath(pid) {
+    if let path = processPath(pid), !path.isEmpty {
+        identified = true
         let exe = URL(fileURLWithPath: path).lastPathComponent
         let (bundleId, appName) = bundleInfo(forExecutablePath: path)
         if isProtectedIdentifiers(bundleId: bundleId, name: appName, executableName: exe, exclusions: exclusions) {
-            return true
+            return .protected
         }
     }
-    return false
+    // Fail closed when an ancestor has no readable identifying metadata.
+    return identified ? .allowed : .unknown
 }
-func ancestryStatus(
+func evaluateAncestry(
     for pid: Int32,
+    initialInfo: (ppid: Int32, started: UInt64),
     ownerPid: Int32?,
     ownerCreated: UInt64?,
     exclusions: Set<String>,
-    appsByPid: [Int32: SCRunningApplication]
-) -> AncestryStatus {
-    if pid == ProcessInfo.processInfo.processIdentifier || pid == getppid() { return .protected }
-    guard var info = processInfo(pid) else { return .unknown }
+    appsByPid: [Int32: SCRunningApplication],
+    requiredRoot: ProcessIdentity? = nil
+) -> (status: AncestryStatus, inRequiredTree: Bool) {
+    if pid == ProcessInfo.processInfo.processIdentifier || pid == getppid() {
+        return (.protected, false)
+    }
     var current = pid
+    var info = initialInfo
     var visited = Set<Int32>()
+    var inTree = false
     for _ in 0..<32 {
-        guard current > 1, visited.insert(current).inserted else { return .unknown }
-        if isProtectedNode(current, started: info.started, ownerPid: ownerPid, ownerCreated: ownerCreated, exclusions: exclusions, appsByPid: appsByPid) {
-            return .protected
+        guard current > 1, visited.insert(current).inserted else { return (.unknown, false) }
+        if let root = requiredRoot, current == root.pid, info.started == root.started {
+            inTree = true
         }
+        let status = nodeStatus(
+            current,
+            started: info.started,
+            ownerPid: ownerPid,
+            ownerCreated: ownerCreated,
+            exclusions: exclusions,
+            appsByPid: appsByPid
+        )
+        if status != .allowed { return (status, false) }
         let parentPid = info.ppid
-        if parentPid <= 1 { return .allowed }
+        if parentPid <= 1 {
+            // Re-verify candidate generation stability so two PID generations cannot be mixed.
+            guard processInfo(pid)?.started == initialInfo.started else { return (.unknown, false) }
+            return (.allowed, inTree)
+        }
         guard let parentInfo = processInfo(parentPid), parentInfo.started <= info.started else {
-            return .unknown
+            return (.unknown, false)
         }
         current = parentPid
         info = parentInfo
     }
-    return .unknown
+    return (.unknown, false)
 }
 func displayBaseName(_ displayID: CGDirectDisplayID, index: Int) -> String {
     let key = NSDeviceDescriptionKey("NSScreenNumber")
@@ -296,11 +307,25 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let exclusions = Set(request.exclusions ?? [])
         let ownerCreated = request.ownerCreated ?? pinnedOwnerCreated
         let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
-        func eligibleIdentity(_ app: SCRunningApplication) -> ProcessIdentity? {
-            guard let info = processInfo(app.processID),
-                  ancestryStatus(for: app.processID, ownerPid: request.ownerPid, ownerCreated: ownerCreated, exclusions: exclusions, appsByPid: appsByPid) == .allowed else {
+        func eligibleIdentity(_ app: SCRunningApplication, requiredRoot: ProcessIdentity? = nil) -> ProcessIdentity? {
+            guard let info = processInfo(app.processID) else { return nil }
+            let evaluated = evaluateAncestry(
+                for: app.processID,
+                initialInfo: info,
+                ownerPid: request.ownerPid,
+                ownerCreated: ownerCreated,
+                exclusions: exclusions,
+                appsByPid: appsByPid,
+                requiredRoot: requiredRoot
+            )
+            guard evaluated.status == .allowed, requiredRoot == nil || evaluated.inRequiredTree else {
                 return nil
             }
+            if let running = NSRunningApplication(processIdentifier: app.processID),
+               (running.bundleIdentifier ?? "") != app.bundleIdentifier {
+                return nil
+            }
+            guard processInfo(app.processID)?.started == info.started else { return nil }
             return ProcessIdentity(pid: app.processID, started: info.started)
         }
         var chosenApps: [SCRunningApplication] = []
@@ -313,24 +338,19 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         } else if let pid = request.pid, let created = request.created {
-            guard let info = processInfo(pid), info.started == created,
-                  let selected = appsByPid[pid],
-                  ancestryStatus(for: pid, ownerPid: request.ownerPid, ownerCreated: ownerCreated, exclusions: exclusions, appsByPid: appsByPid) == .allowed else {
-                fail()
-            }
-            if let running = NSRunningApplication(processIdentifier: pid),
-               (running.bundleIdentifier ?? "") != selected.bundleIdentifier {
+            let root = ProcessIdentity(pid: pid, started: created)
+            guard let selected = appsByPid[pid],
+                  let rootIdentity = eligibleIdentity(selected, requiredRoot: root),
+                  rootIdentity == root else {
                 fail()
             }
             // Include descendant processes (e.g. browser/Electron/game helpers) while
             // omitting protected or unverifiable descendants from the mix.
             for candidate in content.applications {
-                guard candidate.processID == pid || isInProcessTree(candidate.processID, rootPid: pid, rootCreated: created),
-                      let identity = eligibleIdentity(candidate) else {
-                    continue
+                if let identity = eligibleIdentity(candidate, requiredRoot: root) {
+                    chosenApps.append(candidate)
+                    chosenIdentities.append(identity)
                 }
-                chosenApps.append(candidate)
-                chosenIdentities.append(identity)
             }
         } else {
             // Positive membership prevents newly launched excluded applications
@@ -414,9 +434,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: action == "enumerate")
         if action == "applications" {
             let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
-            let apps = content.applications.filter {
-                !$0.bundleIdentifier.isEmpty
-                    && ancestryStatus(for: $0.processID, ownerPid: request.ownerPid, ownerCreated: request.ownerCreated, exclusions: [], appsByPid: appsByPid) == .allowed
+            let ownerCreated = request.ownerCreated ?? request.ownerPid.flatMap { processInfo($0)?.started }
+            let apps = content.applications.filter { candidate in
+                guard !candidate.bundleIdentifier.isEmpty, let info = processInfo(candidate.processID) else { return false }
+                return evaluateAncestry(
+                    for: candidate.processID,
+                    initialInfo: info,
+                    ownerPid: request.ownerPid,
+                    ownerCreated: ownerCreated,
+                    exclusions: [],
+                    appsByPid: appsByPid
+                ).status == .allowed
             }
             var seen = Set<String>()
             try emit(apps.filter { seen.insert($0.bundleIdentifier).inserted }.map { Application(id: $0.bundleIdentifier, label: $0.applicationName) })
@@ -460,8 +488,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
         let exclusions = Set(request.exclusions ?? [])
-        let status = ancestryStatus(for: pid, ownerPid: request.ownerPid, ownerCreated: request.ownerCreated, exclusions: exclusions, appsByPid: appsByPid)
-        try emit(WindowIdentity(created: info.started, protected: status != .allowed))
+        let ownerCreated = request.ownerCreated ?? request.ownerPid.flatMap { processInfo($0)?.started }
+        let evaluated = evaluateAncestry(
+            for: pid,
+            initialInfo: info,
+            ownerPid: request.ownerPid,
+            ownerCreated: ownerCreated,
+            exclusions: exclusions,
+            appsByPid: appsByPid
+        )
+        try emit(WindowIdentity(created: info.started, protected: evaluated.status != .allowed))
     } else {
         let capture = Capture(audio: action == "audio")
         try await capture.start(request)

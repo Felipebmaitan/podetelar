@@ -1666,19 +1666,29 @@ struct DiscoveryOutput {
     applications: Option<Result<Vec<audio::Application>>>,
 }
 
-fn run_discovery_with<D, E, A>(discover: D, encoders: E, applications: A) -> DiscoveryOutput
+fn run_discovery_with<D, E, A>(
+    cancel: &AtomicBool,
+    discover: D,
+    encoders: E,
+    applications: A,
+) -> DiscoveryOutput
 where
-    D: FnOnce() -> sources::Discovery,
+    D: FnOnce(&AtomicBool) -> sources::Discovery,
     E: FnOnce() -> Vec<Encoder>,
-    A: FnOnce() -> Result<Vec<audio::Application>>,
+    A: FnOnce(&AtomicBool) -> Result<Vec<audio::Application>>,
 {
-    let sources = discover();
-    let encoders = encoders();
-    let query_apps = match &sources {
-        sources::Discovery::Available(list) => !cfg!(target_os = "macos") || !list.is_empty(),
-        sources::Discovery::PermissionDenied | sources::Discovery::Unavailable => false,
+    let sources = discover(cancel);
+    let encoders = if cancel.load(Ordering::Acquire) {
+        Vec::new()
+    } else {
+        encoders()
     };
-    let applications = query_apps.then(applications);
+    let query_apps = !cancel.load(Ordering::Acquire)
+        && match &sources {
+            sources::Discovery::Available(list) => !cfg!(target_os = "macos") || !list.is_empty(),
+            sources::Discovery::PermissionDenied | sources::Discovery::Unavailable => false,
+        };
+    let applications = query_apps.then(|| applications(cancel));
     DiscoveryOutput {
         sources,
         encoders,
@@ -1705,25 +1715,30 @@ impl SourceDiscovery {
         }
     }
 
-    fn request(&mut self, shutdown: &Arc<Shutdown>) {
+    fn request(&mut self, shutdown: &Arc<Shutdown>, now: Instant) {
         if shutdown.requested.load(Ordering::Acquire) {
+            return;
+        }
+        if self.retry_at.is_some_and(|at| now < at) {
             return;
         }
         if self.job.is_some() {
             self.queued = true;
             return;
         }
-        self.spawn();
+        self.spawn(shutdown);
     }
 
-    fn spawn(&mut self) {
+    fn spawn(&mut self, shutdown: &Arc<Shutdown>) {
         self.queued = false;
         self.retry_at = None;
-        self.job = Some(tokio::task::spawn_blocking(|| {
+        let shutdown = shutdown.clone();
+        self.job = Some(tokio::task::spawn_blocking(move || {
             run_discovery_with(
-                sources::discover,
+                &shutdown.requested,
+                |cancel| sources::discover_cancellable(Some(cancel)),
                 crate::encoding::encoders,
-                audio::applications,
+                |cancel| audio::applications_cancellable(Some(cancel)),
             )
         }));
     }
@@ -1792,11 +1807,14 @@ impl SourceDiscovery {
     }
 
     fn tick(&mut self, shutdown: &Arc<Shutdown>, now: Instant) {
-        if self.job.is_none()
-            && !shutdown.requested.load(Ordering::Acquire)
-            && (self.queued || self.retry_at.is_some_and(|at| now >= at))
-        {
-            self.spawn();
+        if self.job.is_none() && !shutdown.requested.load(Ordering::Acquire) {
+            if let Some(at) = self.retry_at {
+                if now >= at {
+                    self.spawn(shutdown);
+                }
+            } else if self.queued {
+                self.spawn(shutdown);
+            }
         }
     }
 }
@@ -1817,7 +1835,7 @@ async fn worker(
         state.encoders = encoders.clone();
     });
     let mut source_discovery = SourceDiscovery::new();
-    source_discovery.request(&shutdown);
+    source_discovery.request(&shutdown, Instant::now());
     let mut cameras: Vec<camera::Device> = Vec::new();
     let mut camera_discovery: Option<JoinHandle<Result<Vec<camera::Device>>>> = None;
     let publish_cameras = |result: Result<Vec<camera::Device>>| {
@@ -1918,7 +1936,7 @@ async fn worker(
         };
         let command = queued.command;
         if matches!(command, Command::RefreshSources) {
-            source_discovery.request(&shutdown);
+            source_discovery.request(&shutdown, Instant::now());
             continue;
         }
         if let Command::RefreshCameras { preview_release } = command {
@@ -2122,7 +2140,7 @@ async fn worker(
                                 .find(|candidate| candidate.factory == encoder)
                                 .context("Choose an available hardware encoder.")?
                                 .clone();
-                            let audio = audio::for_source(&source)?;
+                            let audio = audio::for_source(&source, &exclusions)?;
                             (
                                 StreamConfig {
                                     source,
@@ -2603,9 +2621,10 @@ mod tests {
         // Permission denied sets warning and schedules 500ms retry.
         discovery.apply(
             run_discovery_with(
-                || sources::Discovery::PermissionDenied,
+                &shutdown.requested,
+                |_| sources::Discovery::PermissionDenied,
                 Vec::new,
-                || unreachable!("audio apps skipped while permission denied"),
+                |_| unreachable!("audio apps skipped while permission denied"),
             ),
             &snapshot,
             &shutdown,
@@ -2621,9 +2640,10 @@ mod tests {
         // Non-permission discovery failure does NOT show Screen Recording banner and backs off.
         discovery.apply(
             run_discovery_with(
-                || sources::Discovery::Unavailable,
+                &shutdown.requested,
+                |_| sources::Discovery::Unavailable,
                 Vec::new,
-                || unreachable!("audio apps skipped when discovery unavailable"),
+                |_| unreachable!("audio apps skipped when discovery unavailable"),
             ),
             &snapshot,
             &shutdown,
@@ -2637,12 +2657,20 @@ mod tests {
         assert_eq!(discovery.retry_at, Some(now + Duration::from_secs(2)));
         assert_eq!(discovery.unavailable_backoff, Duration::from_secs(2));
 
+        // Picker refresh requests before retry_at must respect backoff instead of respawning.
+        discovery.request(&shutdown, now + Duration::from_millis(1500));
+        assert!(discovery.job.is_none());
+        assert!(!discovery.queued);
+        discovery.tick(&shutdown, now + Duration::from_millis(1500));
+        assert!(discovery.job.is_none());
+
         // Second consecutive unavailability doubles backoff.
         discovery.apply(
             run_discovery_with(
-                || sources::Discovery::Unavailable,
+                &shutdown.requested,
+                |_| sources::Discovery::Unavailable,
                 Vec::new,
-                || Ok(Vec::new()),
+                |_| Ok(Vec::new()),
             ),
             &snapshot,
             &shutdown,
@@ -2654,9 +2682,10 @@ mod tests {
         // Successful discovery clears warning, transient error, and resets backoff.
         discovery.apply(
             run_discovery_with(
-                || sources::Discovery::Available(vec![sources::fixture()]),
+                &shutdown.requested,
+                |_| sources::Discovery::Available(vec![sources::fixture()]),
                 Vec::new,
-                || {
+                |_| {
                     Ok(vec![audio::Application {
                         id: "com.example.player".into(),
                         label: "Player".into(),
@@ -2680,23 +2709,40 @@ mod tests {
         assert_eq!(discovery.unavailable_backoff, Duration::from_secs(1));
     }
 
-    #[test]
-    fn source_discovery_discards_in_flight_results_after_shutdown() {
+    #[tokio::test]
+    async fn source_discovery_cancels_in_flight_job_and_discards_results_on_shutdown() {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let shutdown = Arc::new(Shutdown::default());
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_flag = entered.clone();
+        let cancel_shutdown = shutdown.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            run_discovery_with(
+                &cancel_shutdown.requested,
+                |cancel| {
+                    entered_flag.store(true, Ordering::Release);
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    sources::Discovery::Available(vec![sources::fixture()])
+                },
+                Vec::new,
+                |_| unreachable!("audio discovery must not run after shutdown cancellation"),
+            )
+        });
+        let started = Instant::now();
+        while !entered.load(Ordering::Acquire) {
+            assert!(started.elapsed() < Duration::from_secs(1));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         shutdown.request();
+        let output = tokio::time::timeout(Duration::from_secs(1), job)
+            .await
+            .expect("In-flight discovery must stop promptly on shutdown")
+            .unwrap();
         let mut discovery = SourceDiscovery::new();
         discovery.queued = true;
-        discovery.apply(
-            run_discovery_with(
-                || sources::Discovery::Available(vec![sources::fixture()]),
-                Vec::new,
-                || Ok(Vec::new()),
-            ),
-            &snapshot,
-            &shutdown,
-            Instant::now(),
-        );
+        discovery.apply(output, &snapshot, &shutdown, Instant::now());
         assert!(snapshot.lock().unwrap().sources.is_empty());
         assert!(!discovery.queued);
         assert_eq!(discovery.retry_at, None);

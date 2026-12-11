@@ -63,13 +63,14 @@ pub enum Discovery {
     Unavailable,
 }
 
-pub fn discover() -> Discovery {
+pub fn discover_cancellable(cancel: Option<&std::sync::atomic::AtomicBool>) -> Discovery {
     #[cfg(target_os = "macos")]
     {
-        crate::macos::discover()
+        crate::macos::discover_cancellable(cancel)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = cancel;
         Discovery::Available(enumerate())
     }
 }
@@ -99,12 +100,16 @@ pub fn enumerate() -> Vec<Source> {
 }
 
 pub fn validate(source: &Source) -> bool {
-    validate_live(source) == Validation::Valid
+    validate_live_cancellable(source, None) == Validation::Valid
 }
 
-pub fn validate_live(source: &Source) -> Validation {
+pub fn validate_live_cancellable(
+    source: &Source,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Validation {
     #[cfg(windows)]
     {
+        let _ = cancel;
         if windows::validate(source) {
             Validation::Valid
         } else {
@@ -113,10 +118,11 @@ pub fn validate_live(source: &Source) -> Validation {
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos::validate_status(source)
+        crate::macos::validate_status_cancellable(source, cancel)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = cancel;
         if matches!(source.target, Target::Pattern) {
             Validation::Valid
         } else {

@@ -255,8 +255,20 @@ fn spawn(action: &str, request: &Value) -> Result<Child> {
     Ok(child)
 }
 pub fn query<T: serde::de::DeserializeOwned>(action: &str, request: Value) -> Result<T> {
+    query_cancellable(action, request, None)
+}
+
+pub fn query_cancellable<T: serde::de::DeserializeOwned>(
+    action: &str,
+    request: Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<T> {
+    use std::sync::atomic::Ordering;
     // ScreenCaptureKit can wait indefinitely for permission/a dead system service.
-    // Always retain and reap the helper, including read errors and timeouts.
+    // Always retain and reap the helper, including read errors, cancellations, and timeouts.
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        anyhow::bail!("macOS capture query was cancelled.");
+    }
     let mut child = spawn(action, &request)?;
     let output = child.stdout.take().context("Missing helper output.")?;
     let reader = std::thread::spawn(move || {
@@ -268,6 +280,11 @@ pub fn query<T: serde::de::DeserializeOwned>(action: &str, request: Value) -> Re
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let status = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if std::time::Instant::now() < deadline => {
@@ -300,9 +317,14 @@ struct Item {
     pid: u32,
 }
 pub fn discover() -> crate::sources::Discovery {
+    discover_cancellable(None)
+}
+pub fn discover_cancellable(
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> crate::sources::Discovery {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Source>)>> =
         std::sync::Mutex::new(None);
-    let mut cache = CACHE
+    let cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((at, sources)) = cache.as_ref()
@@ -310,7 +332,12 @@ pub fn discover() -> crate::sources::Discovery {
     {
         return crate::sources::Discovery::Available(sources.clone());
     }
-    match enumerate_now() {
+    drop(cache);
+    let result = enumerate_now(cancel);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match result {
         Ok(sources) => {
             if sources.is_empty() && !has_capture_permission() {
                 *cache = None;
@@ -337,9 +364,9 @@ pub fn enumerate() -> Vec<Source> {
         }
     }
 }
-fn enumerate_now() -> Result<Vec<Source>> {
+fn enumerate_now(cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Vec<Source>> {
     Ok(
-        query::<Vec<Item>>("enumerate", json!({"action":"enumerate"}))?
+        query_cancellable::<Vec<Item>>("enumerate", json!({"action":"enumerate"}), cancel)?
             .into_iter()
             .map(|i| Source {
                 info: SourceInfo {
@@ -360,7 +387,10 @@ fn enumerate_now() -> Result<Vec<Source>> {
             .collect(),
     )
 }
-pub fn validate_status(source: &Source) -> crate::sources::Validation {
+pub fn validate_status_cancellable(
+    source: &Source,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> crate::sources::Validation {
     use crate::sources::Validation;
     // Active validation includes minimized/off-Space windows so hiding or
     // switching Spaces does not tear down an active share.
@@ -370,9 +400,10 @@ pub fn validate_status(source: &Source) -> crate::sources::Validation {
             let (Ok(id), Ok(pid)) = (u32::try_from(*handle), i32::try_from(*pid)) else {
                 return Validation::Missing;
             };
-            match query::<bool>(
+            match query_cancellable::<bool>(
                 "validate",
                 json!({"action": "validate", "kind": "window", "id": id, "pid": pid}),
+                cancel,
             ) {
                 Ok(true) => Validation::Valid,
                 Ok(false) => Validation::Missing,
@@ -383,9 +414,10 @@ pub fn validate_status(source: &Source) -> crate::sources::Validation {
             let Ok(id) = u32::try_from(*id) else {
                 return Validation::Missing;
             };
-            match query::<bool>(
+            match query_cancellable::<bool>(
                 "validate",
                 json!({"action": "validate", "kind": "monitor", "id": id}),
+                cancel,
             ) {
                 Ok(true) => Validation::Valid,
                 Ok(false) => Validation::Missing,

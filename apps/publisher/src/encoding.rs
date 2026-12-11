@@ -167,7 +167,12 @@ impl ValidationTracker {
         }
     }
 
-    fn record(&mut self, outcome: sources::Validation, now: Instant) -> Result<()> {
+    fn record_probe(
+        &mut self,
+        outcome: sources::Validation,
+        probe_started: Instant,
+        now: Instant,
+    ) -> Result<()> {
         match outcome {
             sources::Validation::Valid => {
                 self.transient_since = None;
@@ -177,21 +182,35 @@ impl ValidationTracker {
                 bail!("The capture source closed or disconnected.")
             }
             sources::Validation::TransientError => {
-                let since = *self.transient_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= self.deadline {
-                    bail!(
-                        "The capture source could not be verified. Refresh sources and try again."
-                    );
-                }
-                Ok(())
+                self.transient_since.get_or_insert(probe_started);
+                self.check_deadline(now)
             }
         }
     }
+
+    fn check_deadline(&self, now: Instant) -> Result<()> {
+        if self
+            .transient_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= self.deadline)
+        {
+            bail!("The capture source could not be verified. Refresh sources and try again.");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ValidatorState {
+    error: Option<String>,
+    transient_since: Option<Instant>,
 }
 
 struct LiveValidator {
     #[cfg(target_os = "macos")]
-    error: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<ValidatorState>>,
+    #[cfg(target_os = "macos")]
+    cancel: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     done: Arc<(Mutex<bool>, std::sync::Condvar)>,
     #[cfg(target_os = "macos")]
@@ -208,10 +227,12 @@ impl LiveValidator {
     fn start(source: Source, stop: Arc<AtomicBool>) -> Self {
         #[cfg(target_os = "macos")]
         {
-            let error = Arc::new(Mutex::new(None));
+            let state = Arc::new(Mutex::new(ValidatorState::default()));
+            let cancel = Arc::new(AtomicBool::new(false));
             let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
             let worker = if matches!(source.target, Target::Window { .. } | Target::Monitor(_)) {
-                let error = error.clone();
+                let state = state.clone();
+                let cancel = cancel.clone();
                 let done = done.clone();
                 std::thread::Builder::new()
                     .name("podetelar-source-validate".into())
@@ -220,21 +241,37 @@ impl LiveValidator {
                         let (lock, wake) = &*done;
                         loop {
                             let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                            if *guard || stop.load(Ordering::Acquire) {
+                            if *guard
+                                || cancel.load(Ordering::Acquire)
+                                || stop.load(Ordering::Acquire)
+                            {
                                 break;
                             }
                             let (guard, _) = wake
                                 .wait_timeout(guard, Duration::from_millis(500))
                                 .unwrap_or_else(|p| p.into_inner());
-                            if *guard || stop.load(Ordering::Acquire) {
+                            if *guard
+                                || cancel.load(Ordering::Acquire)
+                                || stop.load(Ordering::Acquire)
+                            {
                                 break;
                             }
                             drop(guard);
-                            let outcome = sources::validate_live(&source);
-                            if let Err(err) = tracker.record(outcome, Instant::now()) {
-                                if let Ok(mut slot) = error.lock() {
-                                    *slot = Some(err.to_string());
+                            let probe_started = Instant::now();
+                            let outcome =
+                                sources::validate_live_cancellable(&source, Some(&cancel));
+                            if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let result =
+                                tracker.record_probe(outcome, probe_started, Instant::now());
+                            if let Ok(mut shared) = state.lock() {
+                                shared.transient_since = tracker.transient_since;
+                                if let Err(err) = result {
+                                    shared.error = Some(err.to_string());
+                                    break;
                                 }
+                            } else if result.is_err() {
                                 break;
                             }
                         }
@@ -244,7 +281,8 @@ impl LiveValidator {
                 None
             };
             Self {
-                error,
+                state,
+                cancel,
                 done,
                 worker,
             }
@@ -262,17 +300,29 @@ impl LiveValidator {
     fn check(&mut self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            if let Ok(slot) = self.error.lock()
-                && let Some(message) = slot.as_ref()
-            {
-                bail!("{message}");
+            if let Ok(shared) = self.state.lock() {
+                if let Some(message) = shared.error.as_ref() {
+                    bail!("{message}");
+                }
+                if shared
+                    .transient_since
+                    .is_some_and(|since| since.elapsed() >= Self::TRANSIENT_DEADLINE)
+                {
+                    bail!(
+                        "The capture source could not be verified. Refresh sources and try again."
+                    );
+                }
             }
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.tracker
-                .record(sources::validate_live(&self.source), Instant::now())
+            let now = Instant::now();
+            self.tracker.record_probe(
+                sources::validate_live_cancellable(&self.source, None),
+                now,
+                now,
+            )
         }
     }
 }
@@ -280,6 +330,7 @@ impl LiveValidator {
 #[cfg(target_os = "macos")]
 impl Drop for LiveValidator {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
         let (lock, wake) = &*self.done;
         *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
         wake.notify_all();
@@ -996,52 +1047,117 @@ mod camera_view_tests {
     }
 
     #[test]
-    fn validation_tracker_retries_transient_errors_until_deadline_and_fails_immediately_on_missing()
-    {
+    fn validation_tracker_retries_transient_errors_from_first_probe_start() {
         let start = Instant::now();
         let mut tracker = ValidationTracker::new(Duration::from_secs(6));
+        // First 2-second timeout starts at t=0 and finishes at t=2.
         assert!(
             tracker
-                .record(sources::Validation::TransientError, start)
+                .record_probe(
+                    sources::Validation::TransientError,
+                    start,
+                    start + Duration::from_secs(2),
+                )
+                .is_ok()
+        );
+        // Deadline is measured from first probe start (t=0), so t=5 is still ok,
+        // and t=6 trips check_deadline immediately without waiting for another timeout.
+        assert!(
+            tracker
+                .check_deadline(start + Duration::from_secs(5))
                 .is_ok()
         );
         assert!(
             tracker
-                .record(
-                    sources::Validation::TransientError,
-                    start + Duration::from_secs(5),
-                )
-                .is_ok()
+                .check_deadline(start + Duration::from_secs(6))
+                .is_err()
         );
         // Recovery resets the transient error deadline.
         assert!(
             tracker
-                .record(sources::Validation::Valid, start + Duration::from_secs(5))
-                .is_ok()
-        );
-        assert!(
-            tracker
-                .record(
-                    sources::Validation::TransientError,
-                    start + Duration::from_secs(6),
+                .record_probe(
+                    sources::Validation::Valid,
+                    start + Duration::from_secs(5),
+                    start + Duration::from_secs(5),
                 )
                 .is_ok()
         );
         assert!(
             tracker
-                .record(
-                    sources::Validation::TransientError,
-                    start + Duration::from_secs(12),
-                )
-                .is_err()
+                .check_deadline(start + Duration::from_secs(12))
+                .is_ok()
         );
         // Confirmed missing source fails immediately without waiting for the deadline.
         let mut confirmed = ValidationTracker::new(Duration::from_secs(6));
         assert!(
             confirmed
-                .record(sources::Validation::Missing, start)
+                .record_probe(sources::Validation::Missing, start, start)
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_imagefreeze_keeps_frames_flowing_while_capture_source_pauses() -> Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse::launch(
+            "appsrc name=capture ! queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! imagefreeze is-live=true allow-replace=true ! videorate drop-only=true max-rate=30 ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=NV12,width=320,height=180,framerate=30/1 ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! appsink name=encoded max-buffers=2 drop=true sync=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .expect("macOS imagefreeze test pipeline");
+        let appsrc = pipeline
+            .by_name("capture")
+            .and_downcast::<gstreamer_app::AppSrc>()
+            .context("Missing appsrc")?;
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "BGRA")
+            .field("width", 320_i32)
+            .field("height", 180_i32)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        crate::macos::configure_appsrc(&appsrc, &caps);
+        let raw_seen = Arc::new(AtomicBool::new(false));
+        let seen = raw_seen.clone();
+        pipeline
+            .by_name("encoder_queue")
+            .and_then(|queue| queue.static_pad("sink"))
+            .context("Missing encoder queue pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                seen.store(true, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        let sink = pipeline
+            .by_name("encoded")
+            .and_downcast::<AppSink>()
+            .context("Missing appsink")?;
+        let result = (|| -> Result<()> {
+            pipeline.set_state(gst::State::Playing)?;
+            // Push a single frame (simulating capture before minimizing a window) and then pause upstream.
+            appsrc
+                .push_buffer(gst::Buffer::from_mut_slice(vec![128_u8; 320 * 180 * 4]))
+                .map_err(|_| anyhow::anyhow!("Failed to push initial frame"))?;
+            ensure!(
+                sink.try_pull_sample(gst::ClockTime::from_seconds(2))
+                    .is_some(),
+                "Initial frame did not reach sink"
+            );
+            // Wait with no new upstream frames, then confirm both the unwatched probe and sink stay active.
+            std::thread::sleep(Duration::from_millis(600));
+            raw_seen.store(false, Ordering::Relaxed);
+            while sink.try_pull_sample(gst::ClockTime::ZERO).is_some() {}
+            ensure!(
+                sink.try_pull_sample(gst::ClockTime::from_seconds(2))
+                    .is_some(),
+                "imagefreeze stopped emitting frames after source paused"
+            );
+            ensure!(
+                raw_seen.load(Ordering::Relaxed),
+                "Unwatched raw_frame_seen probe did not fire while source was paused"
+            );
+            Ok(())
+        })();
+        let _ = pipeline.set_state(gst::State::Null);
+        result
     }
 }
 

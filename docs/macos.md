@@ -13,7 +13,8 @@ macOS may show a Gatekeeper prompt for unsigned previews. See
 [Apple's Gatekeeper guidance](https://support.apple.com/en-us/102445).
 
 The macOS port targets Apple Silicon (`arm64`) and macOS 14 or newer. It uses
-ScreenCaptureKit for display/window and application/system audio capture,
+ScreenCaptureKit for display and window capture, private CoreAudio process taps
+for application audio on macOS 14.2 and newer,
 GStreamer's hardware-only VideoToolbox H.264/HEVC encoders, a pinned WebRTC decoder
 adapter requiring hardware VideoToolbox sessions, and output-only WebRTC/CoreAudio
 playback. AV1 receive (8-bit Main profile) is advertised only when VideoToolbox
@@ -46,10 +47,11 @@ transitions that preserve the window ID keeps the share alive while fitting
 resized frames into the negotiated stream (apps that replace the window with a
 separate fullscreen presentation window, such as Keynote or PowerPoint, are not
 followed automatically). Capture never opens a
-microphone. Audio capture uses CoreAudio’s active output process list and
-excludes PodeTelar, Discord, and their child processes. Without a readable
-process list, sharing continues without audio. Window audio uses ScreenCaptureKit
-filters and includes eligible descendants of the shared window. When a process has launchd as its
+microphone. Audio capture taps the selected CoreAudio clients, including
+registered clients that are temporarily idle. It excludes PodeTelar, Discord,
+and their child processes. On macOS 14.0 and 14.1, or without a readable
+CoreAudio process list, sharing continues without audio. Window audio includes
+eligible descendants of the shared window. When a process has launchd as its
 parent, PodeTelar checks the user’s launchd job list to distinguish a managed
 job from a helper left behind by an exited application. Unverifiable processes
 are omitted. Audio pauses while a narrower filter takes effect.
@@ -110,7 +112,8 @@ screen capture, for example when the display is asleep; it does not qualify
 ScreenCaptureKit behavior.
 `node --env-file=.env scripts/qualify-macos-capture.mjs` additionally creates an
 owned changing window and stereo source and requires real CoreAudio output.
-`node scripts/qualify-macos-exclusions.mjs` checks an initially quiet desktop,
+`node scripts/qualify-macos-exclusions.mjs` checks a short sound from an idle
+selected window, an initially quiet desktop,
 late application capture, excluded application launch/restart and a helper
 orphaned before discovery using distinct real tones. Set `MACOS_TEST_APP` for a
 packaged app or run a release build with a current development helper.

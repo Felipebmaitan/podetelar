@@ -137,35 +137,134 @@ func launchRoots() throws -> Set<ProcessIdentity> {
     return Set(roots)
 }
 
-// Keep idle and unrelated hosts out of the desktop filter. A broad list of
-// running applications can pick up audio from a newly launched helper.
-func activeRenderers() throws -> Set<ProcessIdentity> {
-    var property = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+// Exact CoreAudio objects, not application-wide ScreenCaptureKit groups.
+// Keep registered but idle clients in the tap so short sounds are captured.
+struct Renderer: Hashable {
+    let owner: ProcessIdentity
+    let object: AudioObjectID
+
+    func hasOutput() -> Bool {
+        var property = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var active: UInt32 = 0
+        var length = UInt32(MemoryLayout.size(ofValue: active))
+        return AudioObjectGetPropertyData(object, &property, 0, nil, &length, &active) == noErr && active != 0
+    }
+
+    func isCurrent() -> Bool {
+        var property = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var pid: Int32 = 0
+        var length = UInt32(MemoryLayout.size(ofValue: pid))
+        return AudioObjectGetPropertyData(object, &property, 0, nil, &length, &pid) == noErr
+            && pid == owner.pid && processInfo(pid)?.started == owner.started
+    }
+}
+
+func audioClients() throws -> Set<Renderer> {
+    guard #available(macOS 14.2, *) else { return [] }
+    var property = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     let system = AudioObjectID(kAudioObjectSystemObject)
-    // Older systems without a CoreAudio process inventory must not switch
-    // to an unfiltered desktop mix.
-    guard AudioObjectHasProperty(system, &property) else { return [] }
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr, size <= 1024*1024 else { throw InventoryError.incomplete }
     let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
+    guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr,
+          size.isMultiple(of: stride), size <= 1024 * 1024 else { throw InventoryError.incomplete }
     guard size > 0 else { return [] }
-    guard size.isMultiple(of: stride) else { throw InventoryError.incomplete }
     var processes = [AudioObjectID](repeating: 0, count: Int(size / stride))
-    guard processes.withUnsafeMutableBytes({ AudioObjectGetPropertyData(system, &property, 0, nil, &size, $0.baseAddress!) }) == noErr else { throw InventoryError.incomplete }
-    var result = Set<ProcessIdentity>()
+    guard processes.withUnsafeMutableBytes({
+        AudioObjectGetPropertyData(system, &property, 0, nil, &size, $0.baseAddress!)
+    }) == noErr else { throw InventoryError.incomplete }
+    property.mSelector = kAudioProcessPropertyPID
+    var result = Set<Renderer>()
     for object in processes.prefix(Int(size / stride)) {
         var length = UInt32(MemoryLayout<Int32>.size)
-        var running: UInt32 = 0
-        property.mSelector = kAudioProcessPropertyIsRunningOutput
-        guard AudioObjectGetPropertyData(object, &property, 0, nil, &length, &running) == noErr, running != 0 else { continue }
         var pid: Int32 = 0
-        property.mSelector = kAudioProcessPropertyPID
         if AudioObjectGetPropertyData(object, &property, 0, nil, &length, &pid) == noErr,
            let info = processInfo(pid) {
-            result.insert(ProcessIdentity(pid: pid, started: info.started))
+            result.insert(Renderer(owner: ProcessIdentity(pid: pid, started: info.started), object: object))
         }
     }
     return result
+}
+
+// The private aggregate has only a stereo process tap. It never contains a
+// physical input device. Release all resources on replacement or failed setup.
+final class OutputTap {
+    private var tap = AudioObjectID(0)
+    private var device = AudioObjectID(0)
+    private var callback: AudioDeviceIOProcID?
+    private let queue = DispatchQueue(label: "app.podetelar.output-tap")
+
+    deinit {
+        if let callback {
+            AudioDeviceStop(device, callback)
+            AudioDeviceDestroyIOProcID(device, callback)
+        }
+        if device != 0 { AudioHardwareDestroyAggregateDevice(device) }
+        if #available(macOS 14.2, *), tap != 0 { AudioHardwareDestroyProcessTap(tap) }
+    }
+
+    func start(_ members: Set<Renderer>, samples: DispatchQueue, consume: @escaping (Data) -> Void) throws {
+        guard #available(macOS 14.2, *), !members.isEmpty,
+              members.allSatisfy({ $0.isCurrent() }) else { throw InventoryError.incomplete }
+        let description = CATapDescription(stereoMixdownOfProcesses: members.map { $0.object })
+        description.isPrivate = true
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) { description.isProcessRestoreEnabled = false }
+        #endif
+        guard AudioHardwareCreateProcessTap(description, &tap) == noErr else { throw InventoryError.incomplete }
+        let config: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "PodeTelar",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString]]
+        ]
+        guard AudioHardwareCreateAggregateDevice(config as CFDictionary, &device) == noErr else {
+            throw InventoryError.incomplete
+        }
+        // Request the transport rate on our private tap-only aggregate. Never
+        // change the physical device's format.
+        var rate = Float64(48000)
+        var rateProperty = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        _ = AudioObjectSetPropertyData(device, &rateProperty, 0, nil, UInt32(MemoryLayout.size(ofValue: rate)), &rate)
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout.size(ofValue: format))
+        var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &format) == noErr,
+              format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate == 48000,
+              format.mChannelsPerFrame == 2, format.mBitsPerChannel == 32,
+              format.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { throw InventoryError.incomplete }
+
+        // Copy only bounded blocks out of the I/O callback. Never wait on the
+        // publisher pipe here, including during shutdown and tap replacement.
+        let slots = DispatchSemaphore(value: 8)
+        let result = AudioDeviceCreateIOProcIDWithBlock(&callback, device, queue) { _, input, _, _, _ in
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+            guard buffers.count == 1, let buffer = buffers.first, buffer.mNumberChannels == 2,
+                  let bytes = buffer.mData, buffer.mDataByteSize > 0, buffer.mDataByteSize <= 384000,
+                  buffer.mDataByteSize.isMultiple(of: 8), slots.wait(timeout: .now()) == .success else { return }
+            let block = Data(bytes: bytes, count: Int(buffer.mDataByteSize))
+            samples.async {
+                defer { slots.signal() }
+                var pcm = Data(count: block.count / 2)
+                pcm.withUnsafeMutableBytes { output in
+                    let out = output.bindMemory(to: Int16.self)
+                    block.withUnsafeBytes { input in
+                        for (index, value) in input.bindMemory(to: Float.self).enumerated() {
+                            out[index] = Int16(max(-32768, min(32767, (value.isFinite ? value : 0) * 32767))).littleEndian
+                        }
+                    }
+                }
+                consume(pcm)
+            }
+        }
+        guard result == noErr, let callback, AudioDeviceStart(device, callback) == noErr,
+              members.allSatisfy({ $0.isCurrent() }) else { throw InventoryError.incomplete }
+    }
 }
 
 func evaluateAncestry(
@@ -269,13 +368,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var muted = false
     private var emptyMix = false
     private var verifying = false
+    private var receivedAudio = false
     private var heldPCM: [Data] = []
     @MainActor private var interrupted = false
     @MainActor private var restarting = false
     @MainActor private var restarts = 0
     private var audioControl = false
-    private var resumeAfter = CMTime.invalid
-    var audioProcesses: [ProcessIdentity] = []
+    private var output: OutputTap?
+    private var audioProcesses = Set<Renderer>()
     var excludedIdentities = Set<ProcessIdentity>()
     var consecutiveRefreshErrors = 0
     var pinnedOwnerCreated: UInt64?
@@ -388,51 +488,21 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             } else {
                 for row in 0..<height { data.append(base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self), count: width * 4) }
             }
-        } else if type == .audio && audio {
-            if muted || emptyMix || (resumeAfter.isValid && !(sample.presentationTimeStamp >= resumeAfter)) { return }
-            // ScreenCaptureKit supplies 48 kHz planar Float32. Interleave S16 stereo
-            // for the existing transport. Never open a microphone or input device.
-            guard let description = sample.formatDescription,
-                  let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
-                  format.mSampleRate == 48000, format.mChannelsPerFrame == 2,
-                  format.mFormatID == kAudioFormatLinearPCM,
-                  format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-                  format.mBitsPerChannel == 32 else { fail() }
-            var needed = 0
-            var block: CMBlockBuffer?
-            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, bufferListSizeNeededOut: &needed,
-                bufferListOut: nil, bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
-                flags: 0, blockBufferOut: &block)
-            let storage = UnsafeMutableRawPointer.allocate(byteCount: needed, alignment: 16)
-            defer { storage.deallocate() }
-            let list = storage.assumingMemoryBound(to: AudioBufferList.self)
-            guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, bufferListSizeNeededOut: nil,
-                bufferListOut: list, bufferListSize: needed, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
-                flags: 0, blockBufferOut: &block) == noErr else { fail() }
-            let buffers = UnsafeMutableAudioBufferListPointer(list)
-            let frames = CMSampleBufferGetNumSamples(sample)
-            let planar = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
-            guard frames > 0 && frames <= 48000 && buffers.count == (planar ? 2 : 1) else { fail() }
-            for frame in 0..<frames {
-                for channel in 0..<2 {
-                    let buffer = buffers[planar ? channel : 0]
-                    guard let pointer = buffer.mData?.assumingMemoryBound(to: Float.self) else { fail() }
-                    let index = planar ? frame : frame * 2 + channel
-                    guard (index + 1) * 4 <= buffer.mDataByteSize else { fail() }
-                    let sample = pointer[index]
-                    var value = Int16(max(-32768, min(32767, (sample.isFinite ? sample : 0) * 32767))).littleEndian
-                    withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
-                }
-            }
         } else { return }
         guard data.count <= 3840 * 2160 * 4 else { fail() }
-        if audio && verifying {
+        deliveredFrame = true
+        writePacket(data)
+    }
+
+    private func consumeAudio(_ data: Data) {
+        guard !muted && !emptyMix else { return }
+        receivedAudio = true
+        if verifying {
             // Bound the hold to a few normal 10 ms packets. Never publish
             // unverified PCM during a slow or stalled inventory query.
-            if heldPCM.count < 8 && data.count <= 8192 { heldPCM.append(data) }
+            if heldPCM.count < 12 && data.count <= 8192 { heldPCM.append(data) }
             return
         }
-        if !audio { deliveredFrame = true }
         writePacket(data)
     }
     private func writePacket(_ data: Data) {
@@ -451,16 +521,18 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             heldPCM.removeAll(keepingCapacity: true)
             muted = count == nil
             emptyMix = count == 0
-            if !muted { resumeAfter = CMClockGetTime(CMClockGetHostTimeClock()) }
-            guard audioControl else { return }
-            var header = (count.map { 0x80000000 | UInt32($0) } ?? UInt32.max).littleEndian
-            do {
-                try withUnsafeBytes(of: &header) { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
-            } catch { fail() }
+            writeAudioControl(count)
         }
     }
-    @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) throws -> (SCContentFilter, [ProcessIdentity]) {
-        guard let display = content.displays.first else { throw InventoryError.incomplete }
+    private func writeAudioControl(_ count: Int?) {
+        guard audioControl else { return }
+        var header = (count.map { 0x80000000 | UInt32($0) } ?? UInt32.max).littleEndian
+        do {
+            try withUnsafeBytes(of: &header) { try FileHandle.standardOutput.write(contentsOf: Data($0)) }
+        } catch { fail() }
+    }
+    @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) throws -> Set<Renderer> {
+        guard #available(macOS 14.2, *) else { return [] }
         let roots = try launchRoots()
         let exclusions = Set(request.exclusions ?? [])
         let ownerCreated = request.ownerCreated ?? pinnedOwnerCreated
@@ -470,83 +542,65 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             if let current = processInfo(identity.pid) { return current.started == identity.started }
             return kill(identity.pid, 0) == 0 || errno != ESRCH
         }
-        func eligibleIdentity(_ app: SCRunningApplication, requiredRoot: ProcessIdentity? = nil) -> ProcessIdentity? {
-            guard let info = processInfo(app.processID) else { return nil }
-            let identity = ProcessIdentity(pid: app.processID, started: info.started)
+        func eligible(_ identity: ProcessIdentity, root: ProcessIdentity? = nil) -> Bool {
+            let pid = identity.pid
+            guard let info = processInfo(pid), info.started == identity.started else { return false }
             let evaluated = evaluateAncestry(
-                for: app.processID,
-                initialInfo: info,
-                ownerPid: request.ownerPid,
-                ownerCreated: ownerCreated,
-                exclusions: exclusions,
-                appsByPid: appsByPid,
-                roots: roots,
-                excludedIdentities: excludedIdentities,
-                requiredRoot: requiredRoot
+                for: pid, initialInfo: info, ownerPid: request.ownerPid, ownerCreated: ownerCreated,
+                exclusions: exclusions, appsByPid: appsByPid, roots: roots,
+                excludedIdentities: excludedIdentities, requiredRoot: root
             )
-            if evaluated.status == .protected {
-                excludedIdentities.insert(identity)
-                return nil
-            }
-            guard evaluated.status == .allowed, requiredRoot == nil || evaluated.inRequiredTree else {
-                return nil
-            }
-            if let running = NSRunningApplication(processIdentifier: app.processID),
-               (running.bundleIdentifier ?? "") != app.bundleIdentifier {
-                return nil
-            }
-            guard processInfo(app.processID)?.started == info.started else { return nil }
-            return identity
+            if evaluated.status == .protected { excludedIdentities.insert(identity) }
+            guard evaluated.status == .allowed, root == nil || evaluated.inRequiredTree else { return false }
+            if let app = appsByPid[pid], let running = NSRunningApplication(processIdentifier: pid),
+               (running.bundleIdentifier ?? "") != app.bundleIdentifier { return false }
+            return processInfo(pid)?.started == identity.started
         }
-        var chosenApps: [SCRunningApplication] = []
-        var chosenIdentities: [ProcessIdentity] = []
-        if let id = request.application {
-            for candidate in content.applications where candidate.bundleIdentifier == id {
-                if let identity = eligibleIdentity(candidate) {
-                    chosenApps.append(candidate)
-                    chosenIdentities.append(identity)
-                }
-            }
-        } else if let pid = request.pid, let created = request.created {
-            let root = ProcessIdentity(pid: pid, started: created)
-            guard let selected = appsByPid[pid],
-                  let rootIdentity = eligibleIdentity(selected, requiredRoot: root),
-                  rootIdentity == root else {
-                if excludedIdentities.contains(root) { fail() }
+
+        var root: ProcessIdentity?
+        if let pid = request.pid, let created = request.created {
+            let selected = ProcessIdentity(pid: pid, started: created)
+            guard appsByPid[pid] != nil, eligible(selected) else {
+                if excludedIdentities.contains(selected) { fail() }
                 throw InventoryError.incomplete
             }
-            // Include descendant processes (e.g. browser/Electron/game helpers) while
-            // omitting protected or unverifiable descendants from the mix.
-            for candidate in content.applications {
-                if let identity = eligibleIdentity(candidate, requiredRoot: root) {
-                    chosenApps.append(candidate)
-                    chosenIdentities.append(identity)
-                }
-            }
-        } else {
-            for candidate in content.applications {
-                if let identity = eligibleIdentity(candidate) {
-                    chosenApps.append(candidate)
-                    chosenIdentities.append(identity)
-                }
-            }
+            root = selected
         }
-        if let pid = request.pid, let created = request.created,
-           !chosenIdentities.contains(ProcessIdentity(pid: pid, started: created)) {
-            throw InventoryError.incomplete
+        // A window's audio renderer may not have any windows of its own.
+        // Desktop capture remains restricted to attributable applications.
+        let clients = (try? audioClients()) ?? []
+        return clients.filter { client in
+            let app = appsByPid[client.owner.pid]
+            if let id = request.application, app?.bundleIdentifier != id { return false }
+            guard root != nil || app != nil else { return false }
+            return eligible(client.owner, root: root)
         }
-        // An idle window owner is needed to verify ancestry, but including
-        // idle hosts in the audio filter can capture unrelated helper audio.
-        // An unavailable CoreAudio inventory yields an empty positive filter,
-        // even on the first attempt. The next tick tries the inventory again.
-        let active = (try? activeRenderers()) ?? []
-        let included = zip(chosenApps, chosenIdentities).filter { active.contains($0.1) }
-        let filter = SCContentFilter(display: display, including: included.map { $0.0 }, exceptingWindows: [])
-        return (filter, included.map { $0.1 }.sorted())
     }
+
+    @MainActor func installAudio(_ members: Set<Renderer>) throws {
+        setAudioGate(nil)
+        // No I/O callback waits on this queue. Drop the old tap before
+        // activating its replacement and ignore any packets it already queued.
+        samples.sync { output = nil }
+        if !members.isEmpty {
+            let tap = OutputTap()
+            try tap.start(members, samples: samples) { [weak self, weak tap] data in
+                guard let self, let tap, self.output === tap else { return }
+                self.consumeAudio(data)
+            }
+            samples.sync { output = tap }
+        }
+        audioProcesses = members
+        setAudioGate(members.count)
+    }
+
     @MainActor func refreshAudio(_ request: Request) async throws {
-        guard audio, let stream else { return }
-        samples.sync { verifying = true }
+        guard audio else { return }
+        let received = samples.sync { () -> Bool in
+            verifying = true
+            defer { receivedAudio = false }
+            return receivedAudio
+        }
         // A stalled ScreenCaptureKit request can keep emitting old samples.
         // Bound the whole transaction independently of the PCM watchdog.
         let timeout = DispatchWorkItem { fail() }
@@ -561,21 +615,18 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 if info.started != created { fail() }
             }
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-            let (filter, processes) = try audioFilter(request, content)
+            let processes = try audioFilter(request, content)
             if processes != audioProcesses || consecutiveRefreshErrors != 0 {
-                setAudioGate(nil)
-                try await stream.updateContentFilter(filter)
-                audioProcesses = processes
-                setAudioGate(processes.count)
-            } else if processes.isEmpty {
-                // An empty positive filter may produce no samples. Confirm that
-                // inventory is still live without sending synthetic audio.
-                setAudioGate(0)
+                try installAudio(processes)
             } else {
+                // A tap on idle clients may have no I/O callbacks. Confirm
+                // liveness without synthesizing PCM or removing their taps.
+                let idle = !received && !processes.contains(where: { $0.hasOutput() })
                 samples.sync {
                     verifying = false
                     for packet in heldPCM { writePacket(packet) }
                     heldPCM.removeAll(keepingCapacity: true)
+                    if idle && !receivedAudio { writeAudioControl(processes.count) }
                 }
             }
             consecutiveRefreshErrors = 0
@@ -593,9 +644,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let filter: SCContentFilter
         if audio {
-            (filter, audioProcesses) = try audioFilter(request, content)
             audioControl = request.audioControl == true
-            setAudioGate(audioProcesses.count)
+            // Use the same bounded recovery for transient startup inventory
+            // failures as for later refreshes.
+            do { try installAudio(audioFilter(request, content)) }
+            catch {
+                setAudioGate(nil)
+                consecutiveRefreshErrors = 1
+            }
+            return
         } else if request.kind == "window" {
             guard let window = content.windows.first(where: {
                 $0.windowID == request.id
@@ -609,26 +666,21 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         // Match the publisher's orientation-independent 4K envelope. A silent
         // clamp changes the packet length and breaks the fixed-size BGRA pipe.
-        targetWidth = audio ? 16 : (request.width ?? 1920)
-        targetHeight = audio ? 16 : (request.height ?? 1080)
+        targetWidth = request.width ?? 1920
+        targetHeight = request.height ?? 1080
         guard (2...3840).contains(max(targetWidth, targetHeight)),
               (2...2160).contains(min(targetWidth, targetHeight)) else { fail() }
         config.width = targetWidth
         config.height = targetHeight
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(audio ? 1 : max(1, min(120, request.fps ?? 60))))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, min(120, request.fps ?? 60))))
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 3
-        config.showsCursor = !audio
-        if !audio {
-            config.scalesToFit = true
-            config.preservesAspectRatio = true
-        }
-        config.capturesAudio = audio
-        config.excludesCurrentProcessAudio = true
-        config.sampleRate = 48000
-        config.channelCount = 2
+        config.showsCursor = true
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        config.capturesAudio = false
         let capture = SCStream(filter: filter, configuration: config, delegate: self)
-        try capture.addStreamOutput(self, type: audio ? .audio : .screen, sampleHandlerQueue: samples)
+        try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: samples)
         stream = capture
         try await capture.startCapture()
     }

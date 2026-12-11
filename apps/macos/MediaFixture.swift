@@ -48,5 +48,15 @@ let source = AVAudioSourceNode(format:format) { _,_,count,list in
 engine.attach(source)
 engine.connect(source,to:engine.mainMixerNode,format:format)
 do { try engine.start() } catch { exit(1) }
+if CommandLine.arguments.contains("--burst") {
+    engine.pause()
+    DispatchQueue.global().async {
+        guard readLine() != nil else { exit(1) }
+        DispatchQueue.main.async {
+            do { try engine.start() } catch { exit(1) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { engine.pause() }
+        }
+    }
+}
 FileHandle.standardOutput.write(Data("ready\n".utf8))
 app.run()

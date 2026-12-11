@@ -1,6 +1,7 @@
 // Real late-launch/restart audio sources; no microphone or synthetic capture.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -51,14 +52,63 @@ const runtime = bundle
       GST_REGISTRY_1_0: join(directory, "registry.bin"),
     }
   : macosEnvironment();
-const helper = spawn(
-  join(
-    bundle ?? join(root, ".local/macos/PodeTelar.app"),
-    "Contents/MacOS/PodeTelar",
-  ),
-  ["audio"],
-  { stdio: ["pipe", "pipe", "ignore"] },
+const captureHelper = join(
+  bundle ?? join(root, ".local/macos/PodeTelar.app"),
+  "Contents/MacOS/PodeTelar",
 );
+// Register a real audio client, pause it, then play once between refreshes.
+// The tap must include the idle client before its first short sound.
+const burst = spawn(fixtures[0], ["--burst"], {
+  stdio: ["pipe", "pipe", "ignore"],
+});
+const selected = spawn(captureHelper, ["audio"], {
+  stdio: ["pipe", "pipe", "ignore"],
+});
+try {
+  await once(burst.stdout, "data", { signal: AbortSignal.timeout(5000) });
+  const identity = JSON.parse(
+    execFileSync(captureHelper, ["identity"], {
+      input: JSON.stringify({ action: "identity", id: burst.pid }),
+      timeout: 4000,
+    }),
+  );
+  assert.equal(identity.protected, false);
+  selected.stdin.end(
+    JSON.stringify({
+      action: "audio",
+      pid: burst.pid,
+      created: identity.created,
+    }),
+  );
+  let pending = Buffer.alloc(0),
+    audible = 0;
+  selected.stdout.on("data", (chunk) => {
+    pending = Buffer.concat([pending, chunk]);
+    while (pending.length >= 4) {
+      const length = pending.readUInt32LE(0);
+      assert.ok(length <= 192000 && length % 4 === 0);
+      if (pending.length < length + 4) break;
+      for (let offset = 4; offset < length + 4; offset += 4) {
+        if (Math.abs(pending.readInt16LE(offset)) > 80) audible++;
+      }
+      pending = pending.subarray(length + 4);
+    }
+  });
+  await delay(2500);
+  assert.equal(audible, 0);
+  burst.stdin.end("play\n");
+  await delay(1000);
+  assert.ok(
+    audible > 2000,
+    "Short sound from idle selected window was missed.",
+  );
+} finally {
+  selected.kill();
+  burst.kill();
+}
+const helper = spawn(captureHelper, ["audio"], {
+  stdio: ["pipe", "pipe", "ignore"],
+});
 helper.stdin.end(
   JSON.stringify({
     action: "audio",

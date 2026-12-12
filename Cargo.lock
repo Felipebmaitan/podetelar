@@ -3625,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "podetelar-portable"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "sha2",
@@ -3637,7 +3637,7 @@ dependencies = [
 
 [[package]]
 name = "podetelar-publisher"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

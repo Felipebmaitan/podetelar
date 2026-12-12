@@ -6,6 +6,7 @@ import CoreVideo
 import CoreAudio
 import CoreServices
 import Darwin
+import os
 
 struct Request: Decodable {
     let action: String
@@ -196,7 +197,27 @@ final class OutputTap {
     private var callback: AudioDeviceIOProcID?
     private let queue = DispatchQueue(label: "app.podetelar.output-tap")
 
+    // A format notification permanently retires this tap. Even a quick
+    // 48 -> 44.1 -> 48 kHz transition invalidates all its queued packets.
+    private let retired = OSAllocatedUnfairLock(initialState: false)
+    private var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+
+    private func monitorFormat(_ address: AudioObjectPropertyAddress) throws {
+        var property = address
+        let listener: AudioObjectPropertyListenerBlock = { [retired] _, _ in
+            retired.withLock { $0 = true }
+        }
+        guard AudioObjectAddPropertyListenerBlock(device, &property, nil, listener) == noErr else {
+            throw InventoryError.incomplete
+        }
+        listeners.append((address, listener))
+    }
+
     deinit {
+        for (address, listener) in listeners {
+            var property = address
+            AudioObjectRemovePropertyListenerBlock(device, &property, nil, listener)
+        }
         if let callback {
             AudioDeviceStop(device, callback)
             AudioDeviceDestroyIOProcID(device, callback)
@@ -208,6 +229,7 @@ final class OutputTap {
     // Read on the delivery queue, never in the device I/O callback. A route
     // change can renegotiate the aggregate without changing process IDs.
     func validFormat() -> Bool {
+        guard !retired.withLock({ $0 }) else { return false }
         var rate: Float64 = 0
         var size = UInt32(MemoryLayout.size(ofValue: rate))
         var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
@@ -248,13 +270,29 @@ final class OutputTap {
         var rate = Float64(48000)
         var rateProperty = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        _ = AudioObjectSetPropertyData(device, &rateProperty, 0, nil, UInt32(MemoryLayout.size(ofValue: rate)), &rate)
+        if !validFormat() {
+            // CoreAudio applies a new rate asynchronously. Let our own change
+            // settle before arming the permanent format listeners.
+            let applied = DispatchSemaphore(value: 0)
+            let listener: AudioObjectPropertyListenerBlock = { _, _ in applied.signal() }
+            guard AudioObjectAddPropertyListenerBlock(device, &rateProperty, nil, listener) == noErr else {
+                throw InventoryError.incomplete
+            }
+            defer { AudioObjectRemovePropertyListenerBlock(device, &rateProperty, nil, listener) }
+            guard AudioObjectSetPropertyData(device, &rateProperty, 0, nil,
+                      UInt32(MemoryLayout.size(ofValue: rate)), &rate) == noErr else { throw InventoryError.incomplete }
+            _ = applied.wait(timeout: .now() + 1)
+        }
+        try monitorFormat(rateProperty)
+        try monitorFormat(AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain))
         guard validFormat() else { throw InventoryError.incomplete }
 
         // Copy only bounded blocks out of the I/O callback. Never wait on the
         // publisher pipe here, including during shutdown and tap replacement.
         let slots = DispatchSemaphore(value: 8)
-        let result = AudioDeviceCreateIOProcIDWithBlock(&callback, device, queue) { _, input, _, _, _ in
+        let result = AudioDeviceCreateIOProcIDWithBlock(&callback, device, queue) { [retired] _, input, _, _, _ in
+            guard !retired.withLock({ $0 }) else { return }
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
             guard buffers.count == 1, let buffer = buffers.first, buffer.mNumberChannels == 2,
                   let bytes = buffer.mData, buffer.mDataByteSize > 0, buffer.mDataByteSize <= 384000,
@@ -262,6 +300,7 @@ final class OutputTap {
             let block = Data(bytes: bytes, count: Int(buffer.mDataByteSize))
             samples.async {
                 defer { slots.signal() }
+                guard !retired.withLock({ $0 }) else { return }
                 var pcm = Data(count: block.count / 2)
                 pcm.withUnsafeMutableBytes { output in
                     let out = output.bindMemory(to: Int16.self)
@@ -548,7 +587,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     @MainActor func audioFilter(_ request: Request, _ content: SCShareableContent) throws -> Set<Renderer> {
         guard #available(macOS 14.2, *) else { return [] }
-        let roots = try launchRoots()
+        guard let roots = try? launchRoots() else { return [] }
         let exclusions = Set(request.exclusions ?? [])
         let ownerCreated = request.ownerCreated ?? pinnedOwnerCreated
         let appsByPid = Dictionary(content.applications.map { ($0.processID, $0) }, uniquingKeysWith: { first, _ in first })
@@ -687,9 +726,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             } else {
                 samples.sync {
                     verifying = false
+                    defer { heldPCM.removeAll(keepingCapacity: true) }
                     guard !formatChanged else { return }
-                    for packet in heldPCM { writePacket(packet) }
-                    heldPCM.removeAll(keepingCapacity: true)
+                    for packet in heldPCM {
+                        guard output?.validFormat() == true else { return }
+                        writePacket(packet)
+                    }
                     // Idle clients and devices waiting for authorization may
                     // not produce callbacks. A missing active tap is rebuilt.
                     if !received && !receivedAudio { writeAudioControl(processes.count) }

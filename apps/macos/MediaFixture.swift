@@ -19,6 +19,9 @@ if CommandLine.arguments.contains("--short-lived") {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let window = NSWindow(contentRect: NSRect(x:80,y:80,width:640,height:360), styleMask:[.titled,.closable], backing:.buffered, defer:false)
+// Keep the test window selectable if the active Space changes between
+// discovery and publication, including between hardware codec runs.
+window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 window.title = "PodeTelar qualification"
 let view = NSView(frame:NSRect(x:0,y:0,width:640,height:360))
 view.wantsLayer = true

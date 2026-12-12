@@ -1,6 +1,7 @@
 // Real late-launch/restart audio sources; no microphone or synthetic capture.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { root, macosEnvironment } from "./macos-runtime.mjs";
 if (process.platform !== "darwin") throw new Error("Run on macOS.");
 const directory = join(tmpdir(), `podetelar-audio-${Date.now()}`);
 const fixtures = [];
-for (const kind of ["allowed", "excluded"]) {
+for (const kind of ["allowed", "excluded", "ordinary-child"]) {
   const app = join(directory, `${kind}.app`);
   mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
   writeFileSync(
@@ -38,11 +39,72 @@ for (const kind of ["allowed", "excluded"]) {
   });
   fixtures.push(executable);
 }
-const helper = spawn(
-  join(root, ".local/macos/PodeTelar.app/Contents/MacOS/PodeTelar"),
-  ["audio"],
-  { stdio: ["pipe", "pipe", "ignore"] },
+const bundle = process.env.MACOS_TEST_APP;
+const executable = bundle
+  ? join(bundle, "Contents/Helpers/PodeTelar.app/Contents/MacOS/PodeTelar")
+  : join(root, "target/release/podetelar-publisher");
+const runtime = bundle
+  ? {
+      ...process.env,
+      GST_PLUGIN_SYSTEM_PATH_1_0: join(bundle, "Contents/PlugIns"),
+      GST_PLUGIN_PATH_1_0: "",
+      GST_PLUGIN_SCANNER_1_0: join(bundle, "Contents/MacOS/gst-plugin-scanner"),
+      GST_REGISTRY_1_0: join(directory, "registry.bin"),
+    }
+  : macosEnvironment();
+const captureHelper = join(
+  bundle ?? join(root, ".local/macos/PodeTelar.app"),
+  "Contents/MacOS/PodeTelar",
 );
+// Register a real audio client, pause it, then play once between refreshes.
+// The tap must include the idle client before its first short sound.
+const burst = spawn(fixtures[0], ["--burst"], {
+  stdio: ["pipe", "pipe", "ignore"],
+});
+const selected = spawn(executable, ["--qualify-audio"], {
+  env: runtime,
+  timeout: 12000,
+  stdio: ["pipe", "pipe", "ignore"],
+});
+try {
+  await once(burst.stdout, "data", { signal: AbortSignal.timeout(5000) });
+  const identity = JSON.parse(
+    execFileSync(captureHelper, ["identity"], {
+      input: JSON.stringify({ action: "identity", id: burst.pid }),
+      timeout: 4000,
+    }),
+  );
+  assert.equal(identity.protected, false);
+  let report = "";
+  selected.stdout.on("data", (chunk) => {
+    report += chunk;
+    assert.ok(report.length < 65536);
+  });
+  const done = once(selected, "close");
+  selected.stdin.end(
+    JSON.stringify({
+      choice: {
+        mode: "window",
+        application: { pid: burst.pid, created: identity.created },
+      },
+      seconds: 5,
+    }),
+  );
+  await delay(2500);
+  burst.stdin.end("play\n");
+  assert.equal((await done)[0], 0, "Window audio publisher failed.");
+  const metrics = JSON.parse(report);
+  assert.ok(
+    metrics.channel_difference_peak > 0.003 && metrics.tones[0] > 0.001,
+    "Short sound from idle selected window was missed.",
+  );
+} finally {
+  selected.kill();
+  burst.kill();
+}
+const helper = spawn(captureHelper, ["audio"], {
+  stdio: ["pipe", "pipe", "ignore"],
+});
 helper.stdin.end(
   JSON.stringify({
     action: "audio",
@@ -54,11 +116,10 @@ let pending = Buffer.alloc(0),
 const started = Date.now(),
   bins = new Map();
 // Exercise Rust's no-sample handling while the desktop starts quiet for >3s.
-const native = spawn(
-  join(root, "target/release/podetelar-publisher"),
-  ["--qualify-audio"],
-  { env: macosEnvironment(), stdio: ["pipe", "pipe", "ignore"] },
-);
+const native = spawn(executable, ["--qualify-audio"], {
+  env: runtime,
+  stdio: ["pipe", "pipe", "ignore"],
+});
 let nativeOutput = "";
 native.stdout.on("data", (chunk) => {
   nativeOutput += chunk;
@@ -141,12 +202,59 @@ try {
     "Rust capture failed after initial quiet desktop.",
   );
   assert.ok(JSON.parse(nativeOutput).frames > 48000);
+  assert.ok(JSON.parse(nativeOutput).applications > 0);
+  helper.kill();
+  for (const child of children.slice(1)) child.kill();
+  // Start a completely new capture after the excluded parent's exit. No
+  // previous inventory can have seen or remembered this helper's ancestry.
+  const orphan = Number(
+    execFileSync(fixtures[1], ["--orphan", fixtures[2]], {
+      env: {
+        ...process.env,
+        PODETELAR_TEST_FREQUENCY: "1320",
+        PODETELAR_TEST_VOLUME: "0.02",
+      },
+      encoding: "utf8",
+      timeout: 3000,
+    }),
+  );
+  assert.ok(Number.isInteger(orphan) && orphan > 1);
+  const verifyOrphan = () =>
+    assert.equal(
+      Number(
+        execFileSync("/bin/ps", ["-o", "ppid=", "-p", String(orphan)], {
+          encoding: "utf8",
+        }),
+      ),
+      1,
+    );
+  await delay(1200);
+  verifyOrphan();
+  const orphanMix = JSON.parse(
+    execFileSync(executable, ["--qualify-audio"], {
+      env: runtime,
+      encoding: "utf8",
+      timeout: 8000,
+      input: JSON.stringify({
+        choice: { mode: "desktop" },
+        exclusions: ["org.podetelar.excluded-qualification"],
+        seconds: 4,
+        playback_tone: false,
+      }),
+    }),
+  );
+  verifyOrphan();
+  assert.ok(orphanMix.tones[0] > 0.003, "Allowed tone missing");
+  assert.ok(
+    orphanMix.tones[2] < 0.0001,
+    "Orphan leaked before first inventory",
+  );
   writeFileSync(
     join(root, ".local/macos/late-audio-results.json"),
     JSON.stringify(measurements, null, 2),
   );
   console.log(
-    "PASS: late allowed application captured; excluded application stayed inaudible across launch and restart.",
+    "PASS: late allowed application captured; excluded application stayed inaudible across launch, restart and early reparenting.",
   );
 } finally {
   helper.kill();

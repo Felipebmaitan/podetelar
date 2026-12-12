@@ -1066,7 +1066,7 @@ async fn publish_fixture(request: FixtureRequest) -> Result<()> {
         }
     };
     let result = async {
-        let audio = if request.source_audio { audio::for_source(&source)? } else {request.audio.clone()};
+        let audio = if request.source_audio { audio::for_source(&source, &request.exclusions)? } else {request.audio.clone()};
         let config=publisher::StreamConfig { source,encoder:encoder.clone(),quality:request.quality,policy:admission.stream_policy().await?,audio,exclusions:request.exclusions.clone() };
         ensure!(request.upload_limit_bps.is_none_or(|v|(64_000..=100_000_000).contains(&v)),"Invalid fixture upload ceiling.");
         let mut active = if request.upload_limit_bps.is_some() {

@@ -1,9 +1,27 @@
 // MIT. Explicit local audio/window qualification fixture; never packaged.
 import AppKit
 import AVFoundation
+// Exit before the first audio inventory, leaving a helper with PPID 1.
+// Limit the helper's lifetime even if the qualification script is interrupted.
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--orphan" {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[2])
+    child.arguments = ["--short-lived"]
+    child.standardOutput = FileHandle.nullDevice
+    child.standardError = FileHandle.nullDevice
+    try child.run()
+    print(child.processIdentifier)
+    exit(0)
+}
+if CommandLine.arguments.contains("--short-lived") {
+    DispatchQueue.global().asyncAfter(deadline: .now() + 12) { exit(0) }
+}
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let window = NSWindow(contentRect: NSRect(x:80,y:80,width:640,height:360), styleMask:[.titled,.closable], backing:.buffered, defer:false)
+// Keep the test window selectable if the active Space changes between
+// discovery and publication, including between hardware codec runs.
+window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 window.title = "PodeTelar qualification"
 let view = NSView(frame:NSRect(x:0,y:0,width:640,height:360))
 view.wantsLayer = true
@@ -33,5 +51,15 @@ let source = AVAudioSourceNode(format:format) { _,_,count,list in
 engine.attach(source)
 engine.connect(source,to:engine.mainMixerNode,format:format)
 do { try engine.start() } catch { exit(1) }
+if CommandLine.arguments.contains("--burst") {
+    engine.pause()
+    DispatchQueue.global().async {
+        guard readLine() != nil else { exit(1) }
+        DispatchQueue.main.async {
+            do { try engine.start() } catch { exit(1) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { engine.pause() }
+        }
+    }
+}
 FileHandle.standardOutput.write(Data("ready\n".utf8))
 app.run()

@@ -9,19 +9,30 @@ use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
 };
 pub(crate) use titlebar::Titlebar;
 
-pub fn request_capture_permission() {
+pub fn has_capture_permission() -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn request_capture_permission() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
         fn CGRequestScreenCaptureAccess() -> bool;
     }
     // The GUI, rather than an ephemeral capture process, owns the permission.
-    unsafe {
-        if !CGPreflightScreenCaptureAccess() {
+    if !has_capture_permission() {
+        unsafe {
             let _ = CGRequestScreenCaptureAccess();
         }
     }
@@ -248,8 +259,19 @@ fn spawn(action: &str, request: &Value) -> Result<Child> {
     Ok(child)
 }
 pub fn query<T: serde::de::DeserializeOwned>(action: &str, request: Value) -> Result<T> {
+    query_cancellable(action, request, None)
+}
+
+pub fn query_cancellable<T: serde::de::DeserializeOwned>(
+    action: &str,
+    request: Value,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<T> {
     // ScreenCaptureKit can wait indefinitely for permission/a dead system service.
-    // Always retain and reap the helper, including read errors and timeouts.
+    // Always retain and reap the helper, including read errors, cancellations, and timeouts.
+    if cancel.is_some_and(|cancelled| cancelled()) {
+        anyhow::bail!("macOS capture query was cancelled.");
+    }
     let mut child = spawn(action, &request)?;
     let output = child.stdout.take().context("Missing helper output.")?;
     let reader = std::thread::spawn(move || {
@@ -261,6 +283,11 @@ pub fn query<T: serde::de::DeserializeOwned>(action: &str, request: Value) -> Re
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let status = loop {
+        if cancel.is_some_and(|cancelled| cancelled()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if std::time::Instant::now() < deadline => {
@@ -292,60 +319,121 @@ struct Item {
     height: u32,
     pid: u32,
 }
-pub fn enumerate() -> Vec<Source> {
+pub fn discover() -> crate::sources::Discovery {
+    discover_cancellable(None)
+}
+pub fn discover_cancellable(cancel: Option<&dyn Fn() -> bool>) -> crate::sources::Discovery {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Source>)>> =
         std::sync::Mutex::new(None);
-    let mut cache = CACHE
+    let cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((at, sources)) = cache.as_ref()
         && at.elapsed() < std::time::Duration::from_millis(250)
     {
-        return sources.clone();
+        return crate::sources::Discovery::Available(sources.clone());
     }
-    let sources = enumerate_now();
-    *cache = Some((std::time::Instant::now(), sources.clone()));
-    sources
-}
-fn enumerate_now() -> Vec<Source> {
-    query::<Vec<Item>>("enumerate", json!({"action":"enumerate"}))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| Source {
-            info: SourceInfo {
-                id: format!("{}:{}", i.kind, i.id),
-                label: i.label,
-                width: i.width,
-                height: i.height,
-            },
-            target: if i.kind == "window" {
-                Target::Window {
-                    handle: i.id as u64,
-                    pid: i.pid,
-                }
+    drop(cache);
+    let result = enumerate_now(cancel);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cancel.is_some_and(|cancelled| cancelled()) {
+        return crate::sources::Discovery::Cancelled;
+    }
+    match result {
+        Ok(sources) => {
+            if sources.is_empty() && !has_capture_permission() {
+                *cache = None;
+                return crate::sources::Discovery::PermissionDenied;
+            }
+            *cache = Some((std::time::Instant::now(), sources.clone()));
+            crate::sources::Discovery::Available(sources)
+        }
+        Err(_) => {
+            *cache = None;
+            if has_capture_permission() {
+                crate::sources::Discovery::Unavailable
             } else {
-                Target::Monitor(i.id as u64)
-            },
-        })
-        .collect()
+                crate::sources::Discovery::PermissionDenied
+            }
+        }
+    }
 }
-pub fn validate(source: &Source) -> bool {
-    matches!(source.target, Target::Pattern | Target::Camera(_))
-        || enumerate().iter().any(|s| {
-            s.info.id == source.info.id
-                && match (&s.target, &source.target) {
-                    (
-                        Target::Window { handle: a, pid: x },
-                        Target::Window { handle: b, pid: y },
-                    ) => a == b && x == y,
-                    (Target::Monitor(a), Target::Monitor(b)) => a == b,
-                    _ => false,
-                }
-        })
+pub fn enumerate() -> Vec<Source> {
+    match discover() {
+        crate::sources::Discovery::Available(sources) => sources,
+        crate::sources::Discovery::Cancelled
+        | crate::sources::Discovery::PermissionDenied
+        | crate::sources::Discovery::Unavailable => Vec::new(),
+    }
+}
+fn enumerate_now(cancel: Option<&dyn Fn() -> bool>) -> Result<Vec<Source>> {
+    Ok(
+        query_cancellable::<Vec<Item>>("enumerate", json!({"action":"enumerate"}), cancel)?
+            .into_iter()
+            .map(|i| Source {
+                info: SourceInfo {
+                    id: format!("{}:{}", i.kind, i.id),
+                    label: i.label,
+                    width: i.width,
+                    height: i.height,
+                },
+                target: if i.kind == "window" {
+                    Target::Window {
+                        handle: i.id as u64,
+                        pid: i.pid,
+                    }
+                } else {
+                    Target::Monitor(i.id as u64)
+                },
+            })
+            .collect(),
+    )
+}
+pub fn validate_status_cancellable(
+    source: &Source,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> crate::sources::Validation {
+    use crate::sources::Validation;
+    // Active validation includes minimized/off-Space windows so hiding or
+    // switching Spaces does not tear down an active share.
+    match &source.target {
+        Target::Pattern | Target::Camera(_) => Validation::Valid,
+        Target::Window { handle, pid } => {
+            let (Ok(id), Ok(pid)) = (u32::try_from(*handle), i32::try_from(*pid)) else {
+                return Validation::Missing;
+            };
+            match query_cancellable::<bool>(
+                "validate",
+                json!({"action": "validate", "kind": "window", "id": id, "pid": pid}),
+                cancel,
+            ) {
+                Ok(true) => Validation::Valid,
+                Ok(false) => Validation::Missing,
+                Err(_) => Validation::TransientError,
+            }
+        }
+        Target::Monitor(id) => {
+            let Ok(id) = u32::try_from(*id) else {
+                return Validation::Missing;
+            };
+            match query_cancellable::<bool>(
+                "validate",
+                json!({"action": "validate", "kind": "monitor", "id": id}),
+                cancel,
+            ) {
+                Ok(true) => Validation::Valid,
+                Ok(false) => Validation::Missing,
+                Err(_) => Validation::TransientError,
+            }
+        }
+    }
 }
 /// Drops before the pipeline: kill closes a blocked pipe, then join its reader.
 /// appsrc never blocks, and only two frames can remain queued.
 pub struct Capture {
+    audio_inventory: Arc<AtomicU64>,
     child: Child,
     reader: Option<JoinHandle<()>>,
 }
@@ -359,6 +447,26 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    // The upper word changes at every filter boundary, even if the count
+    // stays constant. Offset tags let the consumer discard queued old PCM.
+    pub fn audio_inventory(&self) -> (u64, Option<usize>) {
+        let state = self.audio_inventory.load(Ordering::Acquire);
+        let count = state as u32;
+        (
+            state >> 32,
+            (count != 0x7fff_ffff).then_some(count as usize),
+        )
+    }
+
+    // A boundary can arrive between pulling a buffer and consuming it.
+    // Recheck both the tagged generation and the live inventory.
+    pub fn accepts_audio(&self, buffer: &gst::BufferRef, generation: u64) -> bool {
+        let (current, applications) = self.audio_inventory();
+        buffer.offset() == generation
+            && current == generation
+            && applications.is_some_and(|count| count > 0)
+    }
+
     pub fn attach(
         pipeline: &gst::Pipeline,
         name: &str,
@@ -379,29 +487,46 @@ impl Capture {
             .stdout
             .take()
             .context("Missing macOS capture output.")?;
+        let audio = action == "audio";
+        let audio_inventory = Arc::new(AtomicU64::new(0));
+        let inventory = audio_inventory.clone();
         let reader = std::thread::spawn(move || {
+            let mut generation = 0_u64;
             loop {
                 let mut header = [0; 4];
                 if output.read_exact(&mut header).is_err() {
                     break;
                 }
-                let size = u32::from_le_bytes(header) as usize;
+                let word = u32::from_le_bytes(header);
+                if audio && word & 0x8000_0000 != 0 {
+                    generation += 1;
+                    inventory.store(
+                        (generation << 32) | u64::from(word & 0x7fff_ffff),
+                        Ordering::Release,
+                    );
+                    continue;
+                }
+                let size = word as usize;
                 if size == 0 || size > max_packet || fixed_packet.is_some_and(|fixed| fixed != size)
                 {
                     break;
                 }
                 let mut data = vec![0; size];
-                if output.read_exact(&mut data).is_err()
-                    || source
-                        .push_buffer(gst::Buffer::from_mut_slice(data))
-                        .is_err()
-                {
+                if output.read_exact(&mut data).is_err() {
+                    break;
+                }
+                let mut buffer = gst::Buffer::from_mut_slice(data);
+                if audio {
+                    buffer.make_mut().set_offset(generation);
+                }
+                if source.push_buffer(buffer).is_err() {
                     break;
                 }
             }
             let _ = source.end_of_stream();
         });
         Ok(Self {
+            audio_inventory,
             child,
             reader: Some(reader),
         })
@@ -427,6 +552,22 @@ pub(crate) enum VideoCapture {
     },
 }
 
+impl VideoCapture {
+    pub fn check(&self) -> Result<()> {
+        // imagefreeze keeps producing samples even after upstream EOS.
+        if let Self::Screen { _capture: capture } = self {
+            ensure!(
+                capture
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| !reader.is_finished()),
+                "The capture source ended."
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn video(
     pipeline: &gst::Pipeline,
     source: &Source,
@@ -434,9 +575,24 @@ pub fn video(
     height: u32,
     fps: u32,
 ) -> Result<Option<VideoCapture>> {
-    let (kind, id) = match &source.target {
-        Target::Window { handle, .. } => ("window", *handle),
-        Target::Monitor(id) => ("monitor", *id),
+    let request = match &source.target {
+        Target::Window { handle, pid } => json!({
+            "action": "video",
+            "kind": "window",
+            "id": *handle,
+            "pid": *pid,
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }),
+        Target::Monitor(id) => json!({
+            "action": "video",
+            "kind": "monitor",
+            "id": *id,
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }),
         Target::Pattern => return Ok(None),
         Target::Camera(input) => {
             let capture =
@@ -449,7 +605,7 @@ pub fn video(
         pipeline,
         "capture",
         "video",
-        json!({"action":"video","kind":kind,"id":id,"width":width,"height":height,"fps":fps}),
+        request,
         gst::Caps::builder("video/x-raw")
             .field("format", "BGRA")
             .field("width", width as i32)
@@ -476,6 +632,50 @@ pub fn input(source: &Source) -> Result<gst::Element> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_pcm_is_stale_after_retirement_even_when_the_same_client_resumes() {
+        gst::init().unwrap();
+        let capture = Capture {
+            child: Command::new("/usr/bin/true").spawn().unwrap(),
+            reader: None,
+            audio_inventory: Arc::new(AtomicU64::new((1 << 32) | 1)),
+        };
+        let mut queued = gst::Buffer::with_size(1920).unwrap();
+        queued.make_mut().set_offset(1);
+        assert!(capture.accepts_audio(&queued, 1));
+        // Mute on format change, then restore the same number of clients.
+        capture
+            .audio_inventory
+            .store((2 << 32) | 0x7fff_ffff, Ordering::Release);
+        assert!(!capture.accepts_audio(&queued, 1));
+        capture
+            .audio_inventory
+            .store((3 << 32) | 1, Ordering::Release);
+        assert!(!capture.accepts_audio(&queued, 1));
+        assert!(!capture.accepts_audio(&queued, 3));
+        queued.make_mut().set_offset(3);
+        assert!(capture.accepts_audio(&queued, 3));
+    }
+
+    #[test]
+    fn ended_screen_helper_is_detected_independently_of_frozen_frames() {
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let reader = std::thread::spawn(|| {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !reader.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let capture = VideoCapture::Screen {
+            _capture: Capture {
+                child,
+                reader: Some(reader),
+                audio_inventory: Arc::default(),
+            },
+        };
+        assert!(capture.check().is_err());
+    }
 
     #[test]
     fn resolve_helper_selects_outer_bundle_helper_instead_of_self() {

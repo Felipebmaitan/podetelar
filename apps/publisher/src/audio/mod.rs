@@ -59,24 +59,34 @@ pub struct SpectralWindow {
 }
 
 pub fn applications() -> Result<Vec<Application>> {
+    applications_cancellable(None)
+}
+
+pub fn applications_cancellable(cancel: Option<&dyn Fn() -> bool>) -> Result<Vec<Application>> {
     #[cfg(windows)]
     {
+        let _ = cancel;
         let owner = windows::identity(std::process::id())?;
         Ok(windows::inventory()?.applications(owner))
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos::query("applications", serde_json::json!({"action":"applications"}))
+        crate::macos::query_cancellable(
+            "applications",
+            serde_json::json!({"action":"applications","ownerPid":std::process::id()}),
+            cancel,
+        )
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = cancel;
         bail!("Application audio is unavailable on this platform.")
     }
 }
 
 struct Pipeline {
     #[cfg(target_os = "macos")]
-    _capture: crate::macos::Capture,
+    capture: crate::macos::Capture,
     pipeline: gst::Pipeline,
     sink: AppSink,
     #[cfg(windows)]
@@ -157,7 +167,12 @@ impl Pipeline {
             !stop.load(Ordering::Acquire),
             "Audio capture was cancelled."
         );
-        let mut request = serde_json::json!({"action":"audio","exclusions":exclusions});
+        let mut request = serde_json::json!({
+            "action": "audio",
+            "audioControl": true,
+            "exclusions": exclusions,
+            "ownerPid": std::process::id(),
+        });
         match choice {
             Choice::Off => bail!("Choose an application audio mode first."),
             Choice::Desktop => {}
@@ -196,7 +211,7 @@ impl Pipeline {
         let active = Self {
             pipeline,
             sink,
-            _capture: capture,
+            capture,
         };
         active.pipeline.set_state(gst::State::Playing)?;
         Ok(active)
@@ -290,6 +305,8 @@ pub fn run(
         // WebRTC's direct audio source accepts 10 ms stereo blocks. A buffered
         // source would generate RTP silence even without captured audio.
         const STEREO_BLOCK: usize = 960;
+        #[cfg(target_os = "macos")]
+        let mut generation = 0;
         let mut pending_pcm = Vec::new();
         let mut meter = Meter::default();
         let mut window = Instant::now();
@@ -320,10 +337,32 @@ pub fn run(
                 refresh = Instant::now();
             }
             pipeline.check()?;
-            let Some(sample) = pipeline
+            let sample = pipeline
                 .sink
-                .try_pull_sample(gst::ClockTime::from_mseconds(50))
-            else {
+                .try_pull_sample(gst::ClockTime::from_mseconds(50));
+            #[cfg(target_os = "macos")]
+            {
+                let (current, applications) = pipeline.capture.audio_inventory();
+                if current != generation {
+                    pending_pcm.clear();
+                    if let Some(source) = &source {
+                        source.clear_buffer();
+                    }
+                    generation = current;
+                    counters.applications = applications.unwrap_or_default();
+                    last_frame = Instant::now();
+                }
+                // Muted retries and empty inventories have a bounded control
+                // heartbeat. Neither requires PCM from an inactive source.
+                if generation != 0 && applications.unwrap_or_default() == 0 {
+                    ensure!(
+                        last_frame.elapsed() < Duration::from_secs(5),
+                        "Audio refresh timed out."
+                    );
+                    continue;
+                }
+            }
+            let Some(sample) = sample else {
                 ensure!(
                     last_frame.elapsed() < Duration::from_secs(3),
                     "Application audio stopped producing samples."
@@ -342,6 +381,10 @@ pub fn run(
                 continue;
             }
             let buffer = sample.buffer().context("Missing audio samples.")?;
+            #[cfg(target_os = "macos")]
+            if !pipeline.capture.accepts_audio(buffer, generation) {
+                continue;
+            }
             if let Some(age) = pipeline
                 .pipeline
                 .current_running_time()
@@ -392,6 +435,10 @@ pub fn run(
                 let mut blocks = pending_pcm.chunks_exact(STEREO_BLOCK);
                 tokio::runtime::Handle::current().block_on(async {
                     for block in &mut blocks {
+                        #[cfg(target_os = "macos")]
+                        if pipeline.capture.audio_inventory().0 != generation {
+                            break;
+                        }
                         if stop.load(Ordering::Acquire)
                             || screen_demand
                                 .as_ref()
@@ -464,7 +511,9 @@ impl Meter {
 }
 
 /// Source selection owns audio policy; callers cannot accidentally capture another app.
-pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
+pub fn for_source(source: &crate::sources::Source, exclusions: &[String]) -> Result<Choice> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = exclusions;
     match source.target {
         crate::sources::Target::Monitor(_) => Ok(Choice::Desktop),
         #[cfg(not(target_os = "macos"))]
@@ -485,15 +534,16 @@ pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
             }
             #[cfg(target_os = "macos")]
             {
-                let created = crate::macos::query(
+                let identity = crate::macos::query(
                     "identity",
-                    serde_json::json!({"action":"identity","id":pid}),
-                )?;
-                ensure!(
-                    created != 0,
-                    "Cannot safely identify this window audio process."
+                    serde_json::json!({
+                        "action": "identity",
+                        "id": pid,
+                        "exclusions": exclusions,
+                        "ownerPid": std::process::id(),
+                    }),
                 );
-                Ok(Choice::Window(ProcessIdentity { pid, created }))
+                Ok(window_audio_choice(pid, identity))
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             {
@@ -505,4 +555,41 @@ pub fn for_source(source: &crate::sources::Source) -> Result<Choice> {
         #[cfg(any(windows, target_os = "macos"))]
         crate::sources::Target::Camera(_) => Ok(Choice::Off),
     }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+struct WindowIdentity {
+    created: u64,
+    protected: bool,
+}
+
+// Audio discovery cannot authorize a different process or block an otherwise
+// valid video selection. The capture helper validates the window separately.
+#[cfg(target_os = "macos")]
+fn window_audio_choice(pid: u32, result: Result<WindowIdentity>) -> Choice {
+    match result {
+        Ok(WindowIdentity {
+            created,
+            protected: false,
+        }) if created != 0 => Choice::Window(ProcessIdentity { pid, created }),
+        _ => Choice::Off,
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn window_audio_needs_a_verified_unprotected_identity() {
+    let choose =
+        |created, protected| window_audio_choice(42, Ok(WindowIdentity { created, protected }));
+    assert!(window_audio_choice(42, Err(anyhow::anyhow!("inventory unavailable"))) == Choice::Off);
+    assert!(choose(0, false) == Choice::Off);
+    assert!(choose(1, true) == Choice::Off);
+    assert!(
+        choose(1, false)
+            == Choice::Window(ProcessIdentity {
+                pid: 42,
+                created: 1
+            })
+    );
 }

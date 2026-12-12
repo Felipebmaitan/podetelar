@@ -170,7 +170,46 @@ fn notice(message: &str) {
 }
 
 #[cfg(target_os = "macos")]
-fn notice(_message: &str) {
-    // A fixed message only; never interpolate invitations into AppleScript.
-    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", "display alert \"PodeTelar could not start. Reopen the application and try again.\" as critical"]).output();
+fn notice_text(message: &str) -> &'static str {
+    // Fixed messages only; never interpolate invitations into AppleScript.
+    match message {
+        "Invalid room link. Open a fresh invitation from your browser." => {
+            "Invalid room link. Open a fresh invitation from your browser."
+        }
+        "PodeTelar is busy. Try opening the room link again." => {
+            "PodeTelar is busy. Try opening the room link again."
+        }
+        "PodeTelar could not prepare room links. Try reopening the application." => {
+            "PodeTelar could not prepare room links. Try reopening the application."
+        }
+        "The update could not start. Reopen PodeTelar and try again." => {
+            "The update could not start. Reopen PodeTelar and try again."
+        }
+        _ => "PodeTelar could not start. Reopen the application and try again.",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notice(message: &str) {
+    let script = format!("display alert \"{}\" as critical", notice_text(message));
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::notice_text;
+
+    #[test]
+    fn macos_notice_only_emits_known_fixed_messages() {
+        assert_eq!(
+            notice_text("PodeTelar is busy. Try opening the room link again."),
+            "PodeTelar is busy. Try opening the room link again."
+        );
+        assert_eq!(
+            notice_text("podetelar://secret-token\" & do shell script \"evil"),
+            "PodeTelar could not start. Reopen the application and try again."
+        );
+    }
 }

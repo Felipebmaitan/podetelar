@@ -13,7 +13,8 @@ macOS may show a Gatekeeper prompt for unsigned previews. See
 [Apple's Gatekeeper guidance](https://support.apple.com/en-us/102445).
 
 The macOS port targets Apple Silicon (`arm64`) and macOS 14 or newer. It uses
-ScreenCaptureKit for display/window and application/system audio capture,
+ScreenCaptureKit for display and window capture, private CoreAudio process taps
+for application audio on macOS 14.2 and newer,
 GStreamer's hardware-only VideoToolbox H.264/HEVC encoders, a pinned WebRTC decoder
 adapter requiring hardware VideoToolbox sessions, and output-only WebRTC/CoreAudio
 playback. AV1 receive (8-bit Main profile) is advertised only when VideoToolbox
@@ -39,10 +40,27 @@ Allow camera access when macOS asks. If you previously denied it, enable
 PodeTelar under **System Settings → Privacy & Security → Camera**, then try
 again. Camera sharing sends video only. Live cameras are subscribed
 automatically when the hardware and watching allowance permit. Grant Screen & System Audio Recording permission
-to PodeTelar when macOS requests it. The publisher retries source discovery
-automatically while the recording warning is visible. Capture never opens a
-microphone. Desktop audio excludes PodeTelar and Discord; application/window audio
-uses ScreenCaptureKit filters. Exclusion, actual output and physical A/V timing
+to PodeTelar when macOS requests it; the source list repopulates and the
+recording warning clears automatically once discovery succeeds. Resizing a
+shared window, minimizing it, switching Spaces, or entering fullscreen
+transitions that preserve the window ID keeps the share alive while fitting
+resized frames into the negotiated stream (apps that replace the window with a
+separate fullscreen presentation window, such as Keynote or PowerPoint, are not
+followed automatically). Capture never opens a
+microphone. Audio capture taps the selected CoreAudio clients, including
+registered clients that are temporarily idle. The filter is designed to exclude
+PodeTelar, Discord, and their child processes. On macOS 14.0 and 14.1, or without a readable
+CoreAudio process list, sharing continues without audio. Window audio includes
+eligible descendants of the shared window. When a process has launchd as its
+parent, PodeTelar checks the user’s launchd job list to distinguish a managed
+job from a helper left behind by an exited application. Unverifiable processes
+are omitted. Audio pauses while a narrower filter takes effect.
+When macOS asks to capture system audio, video continues while you decide.
+If access is denied, check System Settings → Privacy & Security → Screen &
+System Audio Recording. The app retries audio without restarting video.
+Changing the output format can briefly mute audio while the app rebuilds
+its private 48 kHz stereo device.
+Exclusion, actual output and physical A/V timing
 require separate measurements.
 
 Local media qualification used an Apple M5 Pro on macOS 27.0.1: actual display/window
@@ -99,10 +117,11 @@ screen capture, for example when the display is asleep; it does not qualify
 ScreenCaptureKit behavior.
 `node --env-file=.env scripts/qualify-macos-capture.mjs` additionally creates an
 owned changing window and stereo source and requires real CoreAudio output.
-`node scripts/qualify-macos-exclusions.mjs` checks an initially quiet desktop,
-late application capture and excluded application launch/restart using distinct
-real tones. Run a release build first; this qualifier uses the development
-helper and release Rust binary.
+`node scripts/qualify-macos-exclusions.mjs` checks a short sound from an idle
+selected window, an initially quiet desktop,
+late application capture, excluded application launch/restart and a helper
+orphaned before discovery using distinct real tones. Set `MACOS_TEST_APP` for a
+packaged app or run a release build with a current development helper.
 
 For actual hardware AV1 receive qualification, create a local test fixture using
 an external FFmpeg build with SVT-AV1, then build the explicit qualification

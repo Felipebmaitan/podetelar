@@ -47,6 +47,36 @@ pub mod camera;
 #[path = "sources/windows.rs"]
 mod windows;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Validation {
+    Valid,
+    Missing,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    TransientError,
+}
+
+pub enum Discovery {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Cancelled,
+    Available(Vec<Source>),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    PermissionDenied,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Unavailable,
+}
+
+pub fn discover_cancellable(cancel: Option<&dyn Fn() -> bool>) -> Discovery {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::discover_cancellable(cancel)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cancel;
+        Discovery::Available(enumerate())
+    }
+}
+
 pub fn enumerate() -> Vec<Source> {
     #[cfg(windows)]
     {
@@ -72,17 +102,31 @@ pub fn enumerate() -> Vec<Source> {
 }
 
 pub fn validate(source: &Source) -> bool {
+    validate_live_cancellable(source, None) == Validation::Valid
+}
+
+pub fn validate_live_cancellable(source: &Source, cancel: Option<&dyn Fn() -> bool>) -> Validation {
     #[cfg(windows)]
     {
-        windows::validate(source)
+        let _ = cancel;
+        if windows::validate(source) {
+            Validation::Valid
+        } else {
+            Validation::Missing
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos::validate(source)
+        crate::macos::validate_status_cancellable(source, cancel)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        matches!(source.target, Target::Pattern)
+        let _ = cancel;
+        if matches!(source.target, Target::Pattern) {
+            Validation::Valid
+        } else {
+            Validation::Missing
+        }
     }
 }
 

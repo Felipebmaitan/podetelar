@@ -2838,7 +2838,10 @@ impl PublisherUi {
                 )
                 .show(root, |ui| {
                     if state.screen_recording_warning {
-                        ui.colored_label(palette().error, tr("Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording."));
+                        ui.colored_label(
+                            palette().error,
+                            tr("Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording."),
+                        );
                     }
                     if !state.error.is_empty() {
                         ui.colored_label(palette().error, tr(&state.error));

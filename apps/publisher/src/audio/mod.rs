@@ -534,12 +534,7 @@ pub fn for_source(source: &crate::sources::Source, exclusions: &[String]) -> Res
             }
             #[cfg(target_os = "macos")]
             {
-                #[derive(serde::Deserialize)]
-                struct WindowIdentity {
-                    created: u64,
-                    protected: bool,
-                }
-                let identity: WindowIdentity = crate::macos::query(
+                let identity = crate::macos::query(
                     "identity",
                     serde_json::json!({
                         "action": "identity",
@@ -547,18 +542,8 @@ pub fn for_source(source: &crate::sources::Source, exclusions: &[String]) -> Res
                         "exclusions": exclusions,
                         "ownerPid": std::process::id(),
                     }),
-                )?;
-                if identity.protected {
-                    return Ok(Choice::Off);
-                }
-                ensure!(
-                    identity.created != 0,
-                    "Cannot safely identify this window audio process."
                 );
-                Ok(Choice::Window(ProcessIdentity {
-                    pid,
-                    created: identity.created,
-                }))
+                Ok(window_audio_choice(pid, identity))
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             {
@@ -570,4 +555,41 @@ pub fn for_source(source: &crate::sources::Source, exclusions: &[String]) -> Res
         #[cfg(any(windows, target_os = "macos"))]
         crate::sources::Target::Camera(_) => Ok(Choice::Off),
     }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+struct WindowIdentity {
+    created: u64,
+    protected: bool,
+}
+
+// Audio discovery cannot authorize a different process or block an otherwise
+// valid video selection. The capture helper validates the window separately.
+#[cfg(target_os = "macos")]
+fn window_audio_choice(pid: u32, result: Result<WindowIdentity>) -> Choice {
+    match result {
+        Ok(WindowIdentity {
+            created,
+            protected: false,
+        }) if created != 0 => Choice::Window(ProcessIdentity { pid, created }),
+        _ => Choice::Off,
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn window_audio_needs_a_verified_unprotected_identity() {
+    let choose =
+        |created, protected| window_audio_choice(42, Ok(WindowIdentity { created, protected }));
+    assert!(window_audio_choice(42, Err(anyhow::anyhow!("inventory unavailable"))) == Choice::Off);
+    assert!(choose(0, false) == Choice::Off);
+    assert!(choose(1, true) == Choice::Off);
+    assert!(
+        choose(1, false)
+            == Choice::Window(ProcessIdentity {
+                pid: 42,
+                created: 1
+            })
+    );
 }

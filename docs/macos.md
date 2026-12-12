@@ -48,8 +48,8 @@ resized frames into the negotiated stream (apps that replace the window with a
 separate fullscreen presentation window, such as Keynote or PowerPoint, are not
 followed automatically). Capture never opens a
 microphone. Audio capture taps the selected CoreAudio clients, including
-registered clients that are temporarily idle. It excludes PodeTelar, Discord,
-and their child processes. On macOS 14.0 and 14.1, or without a readable
+registered clients that are temporarily idle. The filter is designed to exclude
+PodeTelar, Discord, and their child processes. On macOS 14.0 and 14.1, or without a readable
 CoreAudio process list, sharing continues without audio. Window audio includes
 eligible descendants of the shared window. When a process has launchd as its
 parent, PodeTelar checks the user’s launchd job list to distinguish a managed

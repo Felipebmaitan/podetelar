@@ -202,10 +202,14 @@ final class OutputTap {
     private let retired = OSAllocatedUnfairLock(initialState: false)
     private var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
-    private func monitorFormat(_ address: AudioObjectPropertyAddress) throws {
+    private func monitorFormat(_ address: AudioObjectPropertyAddress, onRetire: @escaping () -> Void) throws {
         var property = address
         let listener: AudioObjectPropertyListenerBlock = { [retired] _, _ in
-            retired.withLock { $0 = true }
+            let first = retired.withLock { invalid in
+                defer { invalid = true }
+                return !invalid
+            }
+            if first { onRetire() }
         }
         guard AudioObjectAddPropertyListenerBlock(device, &property, nil, listener) == noErr else {
             throw InventoryError.incomplete
@@ -246,7 +250,7 @@ final class OutputTap {
             && format.mBytesPerFrame == 8 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
     }
 
-    func start(_ members: Set<Renderer>, samples: DispatchQueue, consume: @escaping (Data) -> Void) throws {
+    func start(_ members: Set<Renderer>, samples: DispatchQueue, onRetire: @escaping () -> Void, consume: @escaping (Data) -> Void) throws {
         guard #available(macOS 14.2, *), !members.isEmpty,
               members.allSatisfy({ $0.isCurrent() }) else { throw InventoryError.incomplete }
         let description = CATapDescription(stereoMixdownOfProcesses: members.map { $0.object })
@@ -283,9 +287,9 @@ final class OutputTap {
                       UInt32(MemoryLayout.size(ofValue: rate)), &rate) == noErr else { throw InventoryError.incomplete }
             _ = applied.wait(timeout: .now() + 1)
         }
-        try monitorFormat(rateProperty)
+        try monitorFormat(rateProperty, onRetire: onRetire)
         try monitorFormat(AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamFormat,
-            mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain))
+            mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain), onRetire: onRetire)
         guard validFormat() else { throw InventoryError.incomplete }
 
         // Copy only bounded blocks out of the I/O callback. Never wait on the
@@ -548,6 +552,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         writePacket(data)
     }
 
+    // Run on the writer queue, including when no more PCM callbacks arrive.
+    // The boundary invalidates the publisher's appsrc and WebRTC buffers.
+    private func retireAudio(_ tap: OutputTap) {
+        guard output === tap, !formatChanged else { return }
+        formatChanged = true
+        heldPCM.removeAll(keepingCapacity: true)
+        writeAudioControl(nil)
+    }
+
     private func consumeAudio(_ data: Data) {
         guard !muted && !emptyMix else { return }
         receivedAudio = true
@@ -677,12 +690,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let started = await withCheckedContinuation { continuation in
             let setup = DispatchWorkItem { [self, tap] in
                 do {
-                    try tap.start(members, samples: samples) { [weak self, weak tap] data in
+                    let boundary = DispatchWorkItem { [weak self, weak tap] in
+                        if let tap { self?.retireAudio(tap) }
+                    }
+                    try tap.start(members, samples: samples, onRetire: { [samples] in
+                        samples.async(execute: boundary)
+                    }) { [weak self, weak tap] data in
                         guard let self, let tap, self.output === tap, !self.formatChanged else { return }
                         guard tap.validFormat() else {
-                            self.formatChanged = true
-                            self.heldPCM.removeAll(keepingCapacity: true)
-                            self.writeAudioControl(nil)
+                            self.retireAudio(tap)
                             return
                         }
                         self.consumeAudio(data)
@@ -704,9 +720,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             setAudioGate(0)
             return
         }
-        samples.sync { output = tap }
-        audioProcesses = members
-        setAudioGate(members.count)
+        samples.sync {
+            guard tap.validFormat() else { return }
+            output = tap
+            muted = false
+            emptyMix = false
+            audioProcesses = members
+            writeAudioControl(members.count)
+        }
     }
 
     @MainActor func refreshAudio(_ request: Request) async throws {

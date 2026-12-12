@@ -1857,6 +1857,53 @@ impl SourceDiscovery {
     }
 }
 
+// Permission recovery and audio retries must progress even when joining a
+// room or stopping a publication is awaiting network I/O.
+async fn discovery_loop(
+    mut source_discovery: SourceDiscovery,
+    mut requests: mpsc::Receiver<()>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    shutdown: Arc<Shutdown>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => break,
+            finished = async {
+                match &mut source_discovery.job {
+                    Some(job) => job.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                source_discovery.job = None;
+                if let Ok(output) = finished {
+                    source_discovery.apply(output, &snapshot, &shutdown, Instant::now());
+                }
+                source_discovery.tick(&shutdown, Instant::now());
+                continue;
+            }
+            finished = async {
+                match &mut source_discovery.audio.job {
+                    Some(job) => job.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                source_discovery.audio.job = None;
+                if !shutdown.requested.load(Ordering::Acquire) {
+                    source_discovery.audio.complete(finished.context("Audio discovery stopped.").and_then(|value| value), &snapshot, Instant::now());
+                }
+                continue;
+            }
+            request = requests.recv() => {
+                if request.is_none() { break; }
+                source_discovery.request(&shutdown, Instant::now());
+            }
+            _ = tick.tick() => source_discovery.tick(&shutdown, Instant::now()),
+        }
+    }
+}
+
 async fn worker(
     mut commands: mpsc::Receiver<QueuedCommand>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -1872,8 +1919,15 @@ async fn worker(
     update(&snapshot, |state| {
         state.encoders = encoders.clone();
     });
-    let mut source_discovery = SourceDiscovery::new();
-    source_discovery.request(&shutdown, Instant::now());
+    let (refresh, requests) = mpsc::channel(1);
+    let mut discovery = SourceDiscovery::new();
+    discovery.request(&shutdown, Instant::now());
+    tokio::spawn(discovery_loop(
+        discovery,
+        requests,
+        snapshot.clone(),
+        shutdown.clone(),
+    ));
     let mut cameras: Vec<camera::Device> = Vec::new();
     let mut camera_discovery: Option<JoinHandle<Result<Vec<camera::Device>>>> = None;
     let publish_cameras = |result: Result<Vec<camera::Device>>| {
@@ -1905,33 +1959,7 @@ async fn worker(
             biased;
             _ = shutdown.wait() => QueuedCommand { command: Command::Shutdown, capture: None, join: None },
             command = commands.recv() => command.unwrap_or(QueuedCommand { command: Command::Shutdown, capture: None, join: None }),
-            finished = async {
-                match &mut source_discovery.job {
-                    Some(job) => job.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                source_discovery.job = None;
-                if let Ok(output) = finished {
-                    source_discovery.apply(output, &snapshot, &shutdown, Instant::now());
-                }
-                source_discovery.tick(&shutdown, Instant::now());
-                continue;
-            }
-            finished = async {
-                match &mut source_discovery.audio.job {
-                    Some(job) => job.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                source_discovery.audio.job = None;
-                if !shutdown.requested.load(Ordering::Acquire) {
-                    source_discovery.audio.complete(finished.context("Audio discovery stopped.").and_then(|value| value), &snapshot, Instant::now());
-                }
-                continue;
-            }
             _ = tick.tick() => {
-                source_discovery.tick(&shutdown, Instant::now());
                 if camera_discovery.as_ref().is_some_and(JoinHandle::is_finished)
                     && let Some(job) = camera_discovery.take()
                 {
@@ -1986,7 +2014,7 @@ async fn worker(
         };
         let command = queued.command;
         if matches!(command, Command::RefreshSources) {
-            source_discovery.request(&shutdown, Instant::now());
+            let _ = refresh.try_send(());
             continue;
         }
         if let Command::RefreshCameras { preview_release } = command {
@@ -2338,6 +2366,44 @@ async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn permission_recovery_publishes_while_room_join_is_pending() {
+        let shutdown = Arc::new(Shutdown::default());
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        update(&snapshot, |state| {
+            state.connection = "connecting";
+            state.screen_recording_warning = true;
+        });
+        let (_refresh, requests) = mpsc::channel(1);
+        let mut discovery = SourceDiscovery::new();
+        discovery.job = Some(tokio::spawn(async {
+            DiscoveryOutput {
+                sources: sources::Discovery::Available(vec![sources::fixture()]),
+                encoders: Vec::new(),
+            }
+        }));
+        // Keep this test independent of physical audio endpoint enumeration.
+        discovery.audio.job = Some(tokio::spawn(std::future::pending()));
+        let task = tokio::spawn(discovery_loop(
+            discovery,
+            requests,
+            snapshot.clone(),
+            shutdown.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while snapshot.lock().unwrap().screen_recording_warning {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.request();
+        task.await.unwrap();
+        let state = snapshot.lock().unwrap();
+        assert_eq!(state.connection, "connecting");
+        assert_eq!(state.sources.len(), 1);
+    }
+
     #[test]
     fn room_switch_cancels_capture_before_the_worker_handles_the_join() {
         let (sender, mut receiver) = mpsc::channel(8);

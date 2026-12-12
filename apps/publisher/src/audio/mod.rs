@@ -382,7 +382,7 @@ pub fn run(
             }
             let buffer = sample.buffer().context("Missing audio samples.")?;
             #[cfg(target_os = "macos")]
-            if buffer.offset() != generation {
+            if !pipeline.capture.accepts_audio(buffer, generation) {
                 continue;
             }
             if let Some(age) = pipeline

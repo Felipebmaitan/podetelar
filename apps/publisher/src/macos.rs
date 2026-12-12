@@ -458,6 +458,15 @@ impl Capture {
         )
     }
 
+    // A boundary can arrive between pulling a buffer and consuming it.
+    // Recheck both the tagged generation and the live inventory.
+    pub fn accepts_audio(&self, buffer: &gst::BufferRef, generation: u64) -> bool {
+        let (current, applications) = self.audio_inventory();
+        buffer.offset() == generation
+            && current == generation
+            && applications.is_some_and(|count| count > 0)
+    }
+
     pub fn attach(
         pipeline: &gst::Pipeline,
         name: &str,
@@ -623,6 +632,31 @@ pub fn input(source: &Source) -> Result<gst::Element> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_pcm_is_stale_after_retirement_even_when_the_same_client_resumes() {
+        gst::init().unwrap();
+        let capture = Capture {
+            child: Command::new("/usr/bin/true").spawn().unwrap(),
+            reader: None,
+            audio_inventory: Arc::new(AtomicU64::new((1 << 32) | 1)),
+        };
+        let mut queued = gst::Buffer::with_size(1920).unwrap();
+        queued.make_mut().set_offset(1);
+        assert!(capture.accepts_audio(&queued, 1));
+        // Mute on format change, then restore the same number of clients.
+        capture
+            .audio_inventory
+            .store((2 << 32) | 0x7fff_ffff, Ordering::Release);
+        assert!(!capture.accepts_audio(&queued, 1));
+        capture
+            .audio_inventory
+            .store((3 << 32) | 1, Ordering::Release);
+        assert!(!capture.accepts_audio(&queued, 1));
+        assert!(!capture.accepts_audio(&queued, 3));
+        queued.make_mut().set_offset(3);
+        assert!(capture.accepts_audio(&queued, 3));
+    }
 
     #[test]
     fn ended_screen_helper_is_detected_independently_of_frozen_frames() {

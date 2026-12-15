@@ -404,8 +404,6 @@ fn run() -> Result<()> {
                 "PodeTelar",
                 options,
                 Box::new(move |context| {
-                    #[cfg(target_os = "macos")]
-                    macos::request_capture_permission();
                     ui::configure_theme(&context.egui_ctx);
                     let app = ui::PublisherUi::with_browser_link(browser_link);
                     #[cfg(target_os = "macos")]

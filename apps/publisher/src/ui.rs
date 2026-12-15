@@ -1033,7 +1033,42 @@ impl PublisherUi {
             });
     }
 
+    #[cfg(target_os = "macos")]
+    fn screen_access(&mut self, ui: &mut egui::Ui) {
+        let requested = egui::Id::unique("screen-access-requested");
+        let asked = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(requested).unwrap_or(false));
+        ui.label(tr("Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording."));
+        if !asked && ui.button(tr("Allow screen sharing")).clicked() {
+            ui.ctx().data_mut(|data| data.insert_temp(requested, true));
+            crate::macos::request_capture_permission();
+            self.controller.send(Command::RefreshSources);
+        }
+        if ui.button(tr("Open System Settings")).clicked()
+            && !std::process::Command::new("/usr/bin/open")
+                .arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                )
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            self.settings_error = "Could not open System Settings.".into();
+        }
+        if ui.button(tr("Check again")).clicked()
+            || ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true)))
+        {
+            self.controller.send(Command::RefreshSources);
+        }
+        ui.label(tr("Already enabled? Quit PodeTelar, remove its old entry with the minus button, then add the installed app with the plus button and reopen it."));
+    }
+
     fn sharing_menu(&mut self, ui: &mut egui::Ui, state: &Snapshot) {
+        #[cfg(target_os = "macos")]
+        if state.screen_recording_warning {
+            self.screen_access(ui);
+            return;
+        }
         ui.spacing_mut().item_spacing.y = 7.0;
         let encoder = state.encoders.iter().find(|e| e.factory == self.encoder);
         let source = state.sources.iter().find(|s| s.id == self.source_id);
@@ -2822,8 +2857,7 @@ impl PublisherUi {
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(root, |ui| self.room_header(ui, &state));
-        if state.screen_recording_warning
-            || !state.error.is_empty()
+        if !state.error.is_empty()
             || !self.settings_error.is_empty()
             || !state.policy_notice.is_empty()
             || state.busy
@@ -2837,12 +2871,6 @@ impl PublisherUi {
                         .inner_margin(egui::Margin::symmetric(16, 8)),
                 )
                 .show(root, |ui| {
-                    if state.screen_recording_warning {
-                        ui.colored_label(
-                            palette().error,
-                            tr("Allow PodeTelar in macOS Settings → Privacy & Security → Screen & System Audio Recording."),
-                        );
-                    }
                     if !state.error.is_empty() {
                         ui.colored_label(palette().error, tr(&state.error));
                     }
@@ -3159,7 +3187,7 @@ impl PublisherUi {
                                         )
                                         .fill(p.accent)
                                     };
-                                    let can_share = screen_live || (can_start && self.valid_selection(state));
+                                    let can_share = screen_live || (can_start && (state.screen_recording_warning || self.valid_selection(state)));
                                     let (screen_action, screen_settings) = sharing_split_button(
                                         ui,
                                         screen_action,
@@ -3171,6 +3199,9 @@ impl PublisherUi {
                                     if screen_action.clicked() {
                                         if screen_live {
                                             self.controller.send(Command::Stop);
+                                        } else if state.screen_recording_warning {
+                                            self.clear_picker();
+                                            self.sharing_setup = Some(SharingSetup::Screen);
                                         } else {
                                             self.send_settings(false);
                                             self.sharing_setup = None;
@@ -3311,7 +3342,8 @@ impl PublisherUi {
                             self.sharing_setup = None;
                             self.clear_picker();
                         }
-                        if (screen || camera::SUPPORTED)
+                        if (!screen || !state.screen_recording_warning)
+                            && (screen || camera::SUPPORTED)
                             && ui
                                 .add(
                                     egui::Button::new(skin::strong(
@@ -3359,7 +3391,7 @@ impl PublisherUi {
                             }
                         });
                 });
-                if screen {
+                if screen && !state.screen_recording_warning {
                     self.sharing_actions(ui, state);
                 }
             });
@@ -6147,6 +6179,25 @@ mod tests {
         draw(&mut app, vec![]);
         let ([screen, camera], _) = draw(&mut app, vec![]);
         assert!((screen.center().y - camera.center().y).abs() < 0.5);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(commands().is_none());
+            (app.controller, commands) = Controller::recording_for_test(Snapshot {
+                screen_recording_warning: true,
+                ..state.clone()
+            });
+            draw(&mut app, vec![]);
+            let panel = click(&mut app, screen.left_center() + egui::vec2(42.0, 0.0));
+            assert!(app.sharing_setup == Some(SharingSetup::Screen));
+            assert!(commands().is_none());
+            text_center(&panel, tr("Open System Settings"));
+            text_center(&panel, tr("Allow screen sharing"));
+            click(&mut app, text_center(&panel, tr("Check again")));
+            assert!(matches!(commands(), Some(Command::RefreshSources)));
+            app.sharing_setup = None;
+            (app.controller, commands) = Controller::recording_for_test(state.clone());
+            draw(&mut app, vec![]);
+        }
         click(&mut app, camera.left_center() + egui::vec2(42.0, 0.0));
         assert!(app.sharing_setup.is_none());
         assert!(matches!(

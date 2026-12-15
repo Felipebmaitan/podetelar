@@ -825,6 +825,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         return
     }
     let request = try JSONDecoder().decode(Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
+    // Check in the process that actually uses ScreenCaptureKit. Enumerating
+    // shareable content can itself present a system prompt. EX_NOPERM is
+    // distinct from transient service failures in the publisher protocol.
+    guard CGPreflightScreenCaptureAccess() else { exit(EX_NOPERM) }
     if action == "enumerate" || action == "applications" {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: action == "enumerate")
         if action == "applications" {
@@ -945,6 +949,9 @@ if CommandLine.arguments.count > 1 {
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in do { try await command(action); exit(0) } catch {
         let code = (error as NSError).code
+        if (error as NSError).domain == SCStreamErrorDomain && code == SCStreamError.Code.userDeclined.rawValue {
+            exit(EX_NOPERM)
+        }
         FileHandle.standardError.write(Data("macOS capture error code: \(code)\n".utf8)); fail()
     } }
     app.run()

@@ -65,11 +65,37 @@ jobs:
       - run: cargo clippy --locked --manifest-path apps/installed-launcher/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path apps/installed-launcher/Cargo.toml
       - run: node scripts/qualify-macos-updates.mjs
+      - name: Import the persistent preview identity for published releases
+        if: github.event_name == 'release'
+        env:
+          PREVIEW_P12: ${{ secrets.MACOS_PREVIEW_P12 }}
+        run: |
+          set -euo pipefail
+          : "${PREVIEW_P12:?Missing macOS preview identity}"
+          keychain="$RUNNER_TEMP/preview.keychain-db"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 6000 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/preview.p12"' EXIT
+          printf %s "$PREVIEW_P12" | base64 -D > "$RUNNER_TEMP/preview.p12"
+          unset PREVIEW_P12
+          security import "$RUNNER_TEMP/preview.p12" -k "$keychain" -P preview -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          echo "MACOS_SIGN_IDENTITY=0255942704224ABB4FAB3FC6246B79577FCA6E53" >> "$GITHUB_ENV"
       - name: Build the macOS installer and update feed
         run: npm run native:package:macos
         env:
           INSTALLER_BUILD_NUMBER: ${{ github.run_number }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+      - name: Remove the preview keychain
+        if: always() && github.event_name == 'release'
+        run: |
+          if [[ -f "$RUNNER_TEMP/preview.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/preview.keychain-db"
+          fi
       - name: Verify the release installer
         run: |
           set -euo pipefail

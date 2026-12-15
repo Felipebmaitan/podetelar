@@ -39,9 +39,22 @@ open **Camera settings** to pick a device and see a mirrored local preview.
 Allow camera access when macOS asks. If you previously denied it, enable
 PodeTelar under **System Settings → Privacy & Security → Camera**, then try
 again. Camera sharing sends video only. Live cameras are subscribed
-automatically when the hardware and watching allowance permit. Grant Screen & System Audio Recording permission
-to PodeTelar when macOS requests it; the source list repopulates and the
-recording warning clears automatically once discovery succeeds. Resizing a
+automatically when the hardware and watching allowance permit. Watching or
+using a camera does not require screen access.
+
+Choose **Share screen → Allow screen sharing** to request access. **Open System
+Settings** goes to Privacy & Security → Screen & System Audio Recording. Enable
+PodeTelar in the screen section, then return to the app or click **Check again**.
+Choose the source before starting the stream. If macOS requests a restart,
+quit and reopen PodeTelar.
+
+An enabled switch can refer to an older build. If access still fails, quit
+PodeTelar, remove its stale entry with **−**, use **+** to select the installed
+PodeTelar.app in your Applications folder, then reopen it. A first grant after
+switching from an ad hoc build may be necessary. macOS can also request
+periodic reconfirmation.
+
+Resizing a
 shared window, minimizing it, switching Spaces, or entering fullscreen
 transitions that preserve the window ID keeps the share alive while fitting
 resized frames into the negotiated stream (apps that replace the window with a
@@ -161,11 +174,17 @@ Later leaves the current version installed. The launcher verifies the full
 package's size and SHA-256, waits for the media process to exit, then invokes
 Velopack's macOS replacement helper. No invitation is passed to the updater.
 
-Current CI produces an unsigned preview installer with an ad hoc signed app.
+Published previews use a persistent, self-signed code signing certificate for
+both the host and the media app. This keeps their code requirements stable
+across builds. It does not confer Gatekeeper trust or notarization. The Setup
+installer remains unsigned. PR and manual test builds use ad hoc signatures.
+Release CI requires the encrypted Actions secret `MACOS_PREVIEW_P12` (base64
+PKCS#12, import passphrase `preview`, with confidentiality provided by Actions
+secrets). Keep the private key out of source and artifacts. Rotation requires
+updating the pinned certificate fingerprint and can invalidate existing grants.
 For Developer ID distribution, set `MACOS_SIGN_IDENTITY` to the Developer ID
 Application identity, `MACOS_INSTALLER_SIGN_IDENTITY` to the Developer ID
 Installer identity, and `MACOS_NOTARY_PROFILE` to an existing notarytool
 Keychain profile. The packager notarizes and staples the app used by the update
-feed, then signs, notarizes and staples Setup. GitHub Actions has no release
-credentials configured. GitHub-hosted builds do not qualify GPU capture,
+feed, then signs, notarizes and staples Setup. GitHub Actions has no Apple Developer ID credentials. GitHub-hosted builds do not qualify GPU capture,
 permissions, audible output or a fresh-machine Gatekeeper/update experience.

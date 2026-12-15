@@ -303,6 +303,10 @@ pub fn query_cancellable<T: serde::de::DeserializeOwned>(
     let bytes = reader
         .join()
         .map_err(|_| anyhow::anyhow!("macOS helper reader stopped."))??;
+    // ScreenCapture.swift reserves EX_NOPERM for capture authorization.
+    if status.and_then(|s| s.code()) == Some(77) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+    }
     ensure!(
         status.is_some_and(|s| s.success()) && bytes.len() <= 1024 * 1024,
         "macOS screen recording permission or capture source unavailable."
@@ -350,9 +354,13 @@ pub fn discover_cancellable(cancel: Option<&dyn Fn() -> bool>) -> crate::sources
             *cache = Some((std::time::Instant::now(), sources.clone()));
             crate::sources::Discovery::Available(sources)
         }
-        Err(_) => {
+        Err(error) => {
             *cache = None;
-            if has_capture_permission() {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_none_or(|e| e.kind() != std::io::ErrorKind::PermissionDenied)
+                && has_capture_permission()
+            {
                 crate::sources::Discovery::Unavailable
             } else {
                 crate::sources::Discovery::PermissionDenied

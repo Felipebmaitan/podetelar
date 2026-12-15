@@ -246,6 +246,11 @@ for (const path of [...copied.keys()].filter(
     "--sign",
     identity,
     ...(identity === "-" ? [] : ["--options", "runtime", "--timestamp"]),
+    // Self-signed GStreamer libraries have no Apple Team ID. The scanner
+    // needs the same library exception as the media app, without camera access.
+    ...(identity !== "-" && path === join(executables, "gst-plugin-scanner")
+      ? ["--entitlements", "deploy/macos/scanner.entitlements"]
+      : []),
     path,
   ]);
 run("codesign", [
@@ -343,6 +348,23 @@ const packagedApp = join(unpack, "PodeTelar.app");
 if (!existsSync(join(packagedApp, "Contents/MacOS/UpdateMac")))
   throw new Error("macOS update helper missing.");
 run("codesign", ["--verify", "--deep", "--strict", packagedApp]);
+// Velopack signs the outer app again. Reject any loss of the pinned
+// preview identity in either bundle before publishing the update feed.
+if (/^[a-f0-9]{40}$/i.test(identity) && !notaryProfile) {
+  for (const [bundle, id] of [
+    [packagedApp, "app.podetelar.desktop"],
+    [
+      join(packagedApp, "Contents/Helpers/PodeTelar.app"),
+      "app.podetelar.media",
+    ],
+  ]) {
+    run("codesign", [
+      "--verify",
+      `-R=identifier "${id}" and certificate leaf = H"${identity}"`,
+      bundle,
+    ]);
+  }
+}
 if (notaryProfile) run("xcrun", ["stapler", "validate", packagedApp]);
 const installer = join(
   destination,

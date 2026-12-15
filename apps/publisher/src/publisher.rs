@@ -1817,7 +1817,10 @@ impl SourceDiscovery {
             sources::Discovery::PermissionDenied => {
                 self.audio = AudioDiscovery::default();
                 self.unavailable_backoff = Duration::from_secs(1);
-                self.retry_at = Some(now + Duration::from_millis(500));
+                // Wait for a user action or return from Settings, even when
+                // the helper and the GUI disagree about authorization.
+                self.retry_at = None;
+                self.queued = false;
                 update(snapshot, |state| {
                     state.sources.clear();
                     state.applications.clear();
@@ -2734,7 +2737,8 @@ mod tests {
         let mut discovery = SourceDiscovery::new();
         let now = Instant::now();
 
-        // Permission denied sets warning and schedules 500ms retry.
+        // Permission denial parks discovery, including a queued picker refresh.
+        discovery.queued = true;
         discovery.apply(
             run_discovery_with(
                 &shutdown.requested,
@@ -2750,7 +2754,9 @@ mod tests {
             assert!(state.screen_recording_warning);
             assert!(state.error.is_empty());
         }
-        assert_eq!(discovery.retry_at, Some(now + Duration::from_millis(500)));
+        assert!(discovery.retry_at.is_none());
+        discovery.tick(&shutdown, now + Duration::from_secs(60));
+        assert!(discovery.job.is_none());
 
         // Non-permission discovery failure does NOT show Screen Recording banner and backs off.
         discovery.apply(

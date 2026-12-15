@@ -91,7 +91,10 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
       - name: Remove the preview keychain
         if: always() && github.event_name == 'release'
-        run: security delete-keychain "$RUNNER_TEMP/preview.keychain-db"
+        run: |
+          if [[ -f "$RUNNER_TEMP/preview.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/preview.keychain-db"
+          fi
       - name: Verify the release installer
         run: |
           set -euo pipefail

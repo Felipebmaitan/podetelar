@@ -246,6 +246,11 @@ for (const path of [...copied.keys()].filter(
     "--sign",
     identity,
     ...(identity === "-" ? [] : ["--options", "runtime", "--timestamp"]),
+    // Self-signed GStreamer libraries have no Apple Team ID. The scanner
+    // needs the same library exception as the media app, without camera access.
+    ...(identity !== "-" && path === join(executables, "gst-plugin-scanner")
+      ? ["--entitlements", "deploy/macos/scanner.entitlements"]
+      : []),
     path,
   ]);
 run("codesign", [

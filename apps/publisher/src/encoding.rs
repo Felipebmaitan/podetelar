@@ -475,9 +475,11 @@ impl Encoding {
                 "",
             )
         };
+        // Packed UYVY avoids vtenc’s CVPixelBufferCreateWithPlanarBytes path,
+        // which rejects NV12 with kCVReturnInvalidArgument on macOS 27.3.
         #[cfg(target_os = "macos")]
         let processing = format!(
-            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {cadence} ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=NV12,width={},height={},framerate={}/1 ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} max-keyframe-interval={} realtime=true allow-frame-reordering=false ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoscale add-borders=true ! video/x-raw,width=960,height=540 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
+            "queue name=entry max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! {cadence} ! videoconvert ! videoscale add-borders=true ! video/x-raw,format=UYVY,width={},height={},framerate={}/1 ! tee name=raw raw. ! queue name=encoder_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {} name=hardware bitrate={} max-keyframe-interval={} realtime=true allow-frame-reordering=false ! {media_type},profile={profile} ! {framing} ! appsink name=encoded max-buffers=2 sync=false raw. ! queue name=preview_gate max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoscale add-borders=true ! video/x-raw,width=960,height=540 ! videoconvert ! video/x-raw,format=I420 ! jpegenc quality=85 ! appsink name=preview max-buffers=1 drop=true sync=false async=false wait-on-eos=false{camera_view}",
             mode.width,
             mode.height,
             mode.fps,

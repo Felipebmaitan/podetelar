@@ -58,12 +58,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/livekit.tar
           key: livekit-v1-${{ runner.arch }}-${{ hashFiles('deploy/livekit-usage/**', '.dockerignore', 'compose.yaml') }}
-      - name: Start the freshly built app and patched SFU
+      - name: Install Chromium while starting the app and SFU
         env:
           SFU_CACHE_HIT: ${{ steps.sfu.outputs.cache-hit }}
-        run: bash .github/scripts/start-containers.sh
+        run: |
+          npx playwright install --with-deps chromium &
+          browser=$!
+          status=0
+          bash .github/scripts/start-containers.sh || status=$?
+          wait "$browser" || status=$?
+          exit "$status"
       - run: npm run smoke -- --restart-app
-      - run: npx playwright install --with-deps chromium
       - name: Check desktop administrator UI
         run: npm run test:admin
       - name: Retain browser failure screenshots

@@ -34,6 +34,8 @@ jobs:
           bash -n deploy/production/cd.sh
   containers:
     runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: compose.yaml:.github/compose.ci.yaml
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

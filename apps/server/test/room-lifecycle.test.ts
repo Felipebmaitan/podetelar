@@ -122,7 +122,8 @@ test("background presence cleanup preserves pending rooms, reconnects and outage
   assert.equal(rooms.list(0).rooms.length, 1, "outage cannot close a room");
   fail = false;
   await lifecycle.tick(); // Begin a fresh continuous observation after outage.
-  now += EMPTY_ROOM_GRACE_MS - 1;
+  // Pin the public 60-second contract independently of the implementation.
+  now += 59_999;
   await lifecycle.tick();
   assert.equal(rooms.list(0).rooms.length, 1);
   now++;

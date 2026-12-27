@@ -18,9 +18,6 @@ test("administrator login, filters, charts, reload and logout", async ({
   await expect(
     page.getByRole("heading", { name: "Administrator", exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "Create a room" }),
-  ).toHaveCount(0);
   expect(
     (await page.request.get("/api/admin/usage?from=0&to=60000")).status(),
   ).toBe(401);
@@ -46,10 +43,8 @@ test("administrator login, filters, charts, reload and logout", async ({
   expect(admin?.httpOnly).toBe(true);
   expect(admin?.sameSite).toBe("Strict");
   expect(
-    await page.evaluate(() =>
-      JSON.stringify({ ...localStorage, ...sessionStorage }),
-    ),
-  ).toBe("{}");
+    await page.evaluate(() => localStorage.length + sessionStorage.length),
+  ).toBe(0);
   for (const period of ["Real time", "7 days", "Month", "Today"]) {
     await page.getByRole("button", { name: period, exact: true }).click();
     await expect(

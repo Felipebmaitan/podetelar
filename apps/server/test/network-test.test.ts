@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname, basename } from "node:path";
-import { request } from "node:http";
+import { get, request, type IncomingMessage } from "node:http";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { PROBE_BPS, PROBE_BYTES } from "../src/network-test.js";
@@ -175,15 +175,29 @@ test("real connection transfers authenticate early, share one lease, pace downlo
       headers: { origin, cookie: third },
     });
     assert.equal(thirdLease.statusCode, 200);
-    const controller = new AbortController();
-    const stream = await fetch(address + path + "/download", {
-      headers: { cookie: third, "x-network-probe": thirdLease.json().probe },
-      signal: controller.signal,
+    // Use a dedicated socket so the test controls exactly when it disconnects.
+    const stream = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = get(
+        address + path + "/download",
+        {
+          agent: false,
+          headers: {
+            cookie: third,
+            "x-network-probe": thirdLease.json().probe,
+          },
+        },
+        resolve,
+      );
+      req.once("error", reject);
+      req.setTimeout(5000, () => req.destroy(Error("No download data")));
     });
-    const reader = stream.body!.getReader();
-    assert.ok((await reader.read()).value!.length > 0);
-    controller.abort();
-    await reader.cancel().catch(() => {});
+    try {
+      assert.equal(stream.statusCode, 200);
+      const firstChunk = await stream.iterator().next();
+      assert.ok(!firstChunk.done && firstChunk.value.length > 0);
+    } finally {
+      stream.destroy();
+    }
     const fourth = await newMember("Fourth");
     let released = false;
     for (let retry = 0; retry < 30; retry++) {

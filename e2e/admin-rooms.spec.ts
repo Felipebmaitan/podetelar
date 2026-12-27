@@ -94,7 +94,6 @@ test("room creation, inline expansion, actual clipboard, search, reload and conf
       () => document.documentElement.scrollWidth <= innerWidth + 1,
     ),
   ).toBe(true);
-  await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Close room", exact: true }).click();
   const confirm = page.getByRole("dialog", {
     name: `Close ${name}?`,
@@ -102,7 +101,7 @@ test("room creation, inline expansion, actual clipboard, search, reload and conf
   });
   await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(row).toBeVisible();
-  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Close room", exact: true }).click();
   await confirm
     .getByRole("button", { name: "Close room", exact: true })

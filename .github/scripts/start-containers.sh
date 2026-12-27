@@ -6,5 +6,4 @@ if [[ "$SFU_CACHE_HIT" == true ]] && docker load -i "$RUNNER_TEMP/livekit.tar"; 
   docker compose up --no-build -d --wait
 else
   docker compose up --build -d --wait
-  docker save -o "$RUNNER_TEMP/livekit.tar" "$(docker compose config --images livekit)"
 fi

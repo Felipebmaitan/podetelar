@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["build","validation"]' || '["build"]') }}
+        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["build","validation","tests"]' || '["build"]') }}
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -68,7 +68,7 @@ jobs:
       - run: npm run native:setup
       - if: matrix.lane == 'validation' || github.event_name != 'pull_request'
         run: npm run native:check
-      - if: matrix.lane == 'validation' || github.event_name != 'pull_request'
+      - if: matrix.lane == 'tests' || github.event_name != 'pull_request'
         run: npm run native:test
       - if: matrix.lane == 'validation' || github.event_name != 'pull_request'
         run: cargo fmt --manifest-path apps/installed-launcher/Cargo.toml --check

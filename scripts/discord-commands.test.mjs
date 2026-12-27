@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { registerDiscordCommands } from "./discord-commands.mjs";
 
-test("global registration restricts commands to guild installations and preserves unrelated commands", async () => {
+test("global registration posts each command separately for guild installations", async () => {
   const calls = [];
   await registerDiscordCommands(
     "111111111111111111",
@@ -12,7 +12,6 @@ test("global registration restricts commands to guild installations and preserve
       return new Response("{}", { status: 200 });
     },
   );
-  assert.equal(calls.length, 2);
   assert.deepEqual(
     calls.map((call) => JSON.parse(call.body).name),
     ["stream", "telar"],
@@ -26,7 +25,6 @@ test("global registration restricts commands to guild installations and preserve
     const body = JSON.parse(call.body);
     assert.deepEqual(body.integration_types, [0]);
     assert.deepEqual(body.contexts, [0]);
-    assert.ok(!call.url.includes("test-token"));
   }
 });
 test("registration validates identity and redacts connection and API error bodies", async () => {

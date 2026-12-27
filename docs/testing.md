@@ -18,6 +18,13 @@ Use Node 24 LTS and `npm ci`.
 | `npm run native:test`            | Native and portable Rust tests: capture cancellation, cleanup, audio policy, preview cadence, quality/network controls, activation and packaging/process contracts.                        |
 | `npm run native:room-smoke`      | Actual native decode, codec fallback, watch/stop/rewatch traffic, preview/reconnect, receiver allowance and audio against an isolated Windows API/SFU.                                     |
 
+The default browser run connects a real SFU member, disconnects, reconnects,
+then closes the empty room from another client and waits for the dashboard
+to notice. Server tests advance a controlled clock across 59,999 and 60,000 ms
+and verify session and invitation revocation. To exercise automatic expiry
+in real time, set `PODETELAR_TEST_REAL_EXPIRY=1` for `npm run test:admin`.
+Checks uses that mode on main pushes and manual runs.
+
 Install Chromium with `npx playwright install chromium` before running administrator
 tests. Native acceptance uses Playwright's API client and test runner to launch
 native executables; it requires no browser installation. `npm run native:e2e` runs

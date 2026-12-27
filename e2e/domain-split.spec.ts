@@ -110,10 +110,8 @@ test("a browser downloads authorized bytes directly without sharing cookies or s
       urls.some((url) => url === `${config.directUrl}/api/publisher/download`),
     ).toBe(true);
     expect(
-      await page.evaluate(() =>
-        JSON.stringify({ ...localStorage, ...sessionStorage }),
-      ),
-    ).toBe("{}");
+      await page.evaluate(() => localStorage.length + sessionStorage.length),
+    ).toBe(0);
     // Submitting the same one-use ticket again takes a browser back to recovery.
     await page.getByRole("button", { name: "Download Windows app" }).click();
     await expect(

@@ -30,12 +30,29 @@ test("room creation, inline expansion, actual clipboard, search, reload and conf
   await page.getByRole("button", { name: "+ New room", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "New room", exact: true });
   await expect(dialog).toBeVisible();
+  const checkMobileWidth = async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth + 1,
+      ),
+    ).toBe(true);
+  };
+  await checkMobileWidth();
   await expect(page.getByLabel("Room name", { exact: true })).toBeFocused();
   await page.getByLabel("Room name", { exact: true }).fill(name);
   await page.getByRole("button", { name: "Create room", exact: true }).click();
   await expect(dialog).not.toBeVisible();
   const row = page.getByRole("button", { name: new RegExp(name) });
   await expect(row).toHaveAttribute("aria-expanded", "true");
+  await checkMobileWidth();
+  await expect(
+    page.getByRole("button", { name: "Copy invite", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Close room", exact: true }),
+  ).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 800 });
   await expect(
     page.getByText("Waiting for first join.", { exact: true }),
   ).toBeVisible();
@@ -45,7 +62,9 @@ test("room creation, inline expansion, actual clipboard, search, reload and conf
   ).toBeVisible();
   const invitation = await page.evaluate(() => navigator.clipboard.readText());
   const id = new URL(invitation).pathname.split("/").pop()!;
-  expect(new URL(invitation).hash).toMatch(/^#invite=[A-Za-z0-9_-]{43}$/);
+  expect(/^#invite=[A-Za-z0-9_-]{43}$/.test(new URL(invitation).hash)).toBe(
+    true,
+  );
   await row.click();
   await expect(
     page.getByRole("button", { name: "Copy invite", exact: true }),
@@ -64,23 +83,17 @@ test("room creation, inline expansion, actual clipboard, search, reload and conf
   await expect(
     page.getByText("Invitation copied.", { exact: true }),
   ).toBeVisible();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-    invitation,
-  );
   expect(
-    await page.evaluate(() =>
-      JSON.stringify({ ...localStorage, ...sessionStorage }),
-    ),
-  ).toBe("{}");
+    (await page.evaluate(() => navigator.clipboard.readText())) === invitation,
+  ).toBe(true);
+  expect(
+    await page.evaluate(() => localStorage.length + sessionStorage.length),
+  ).toBe(0);
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth + 1,
     ),
   ).toBe(true);
-  await page.screenshot({
-    path: test.info().outputPath("rooms-expanded.png"),
-    fullPage: true,
-  });
   await page.getByRole("button", { name: "Close room", exact: true }).click();
   const confirm = page.getByRole("dialog", {
     name: `Close ${name}?`,
@@ -88,6 +101,7 @@ test("room creation, inline expansion, actual clipboard, search, reload and conf
   });
   await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(row).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Close room", exact: true }).click();
   await confirm
     .getByRole("button", { name: "Close room", exact: true })
@@ -104,13 +118,14 @@ test("room creation, inline expansion, actual clipboard, search, reload and conf
   expect((await page.request.get("/api/admin/rooms")).status()).toBe(401);
 });
 
-test("real SFU members survive a reconnect, then an empty room expires and disappears", async ({
+test("real SFU members survive a reconnect and the directory reflects external closure", async ({
   page,
   browser,
   request,
   baseURL,
 }) => {
-  test.setTimeout(150000);
+  const waitForExpiry = process.env.PODETELAR_TEST_REAL_EXPIRY === "1";
+  test.setTimeout(waitForExpiry ? 150000 : 90000);
   await signIn(page);
   const origin = baseURL!;
   const name = `Live friends ${Date.now()}`;
@@ -173,10 +188,6 @@ test("real SFU members survive a reconnect, then an empty room expires and disap
     await expect(
       page.locator(".admin-member-list").getByText("Ana", { exact: true }),
     ).toBeVisible();
-    await page.screenshot({
-      path: test.info().outputPath("rooms-live-member.png"),
-      fullPage: true,
-    });
     await disconnect();
     await expect(row).toContainText("Closing soon", { timeout: 15000 });
     await connect();
@@ -186,8 +197,17 @@ test("real SFU members survive a reconnect, then an empty room expires and disap
     ).toBeVisible();
     await disconnect();
     await expect(row).toContainText("Closing soon", { timeout: 15000 });
-    // Real server time and SFU absence, no clock fast-forward or mocked HTTP.
-    await expect(row).toHaveCount(0, { timeout: 80000 });
+    // Main also exercises the wall clock. PRs cover the exact grace boundary
+    // in room-lifecycle.test.ts and close out of band to exercise UI polling.
+    if (!waitForExpiry) {
+      const closed = await page.request.delete(`/api/admin/rooms/${room.id}`, {
+        headers: { Origin: origin },
+      });
+      expect(closed.ok()).toBe(true);
+    }
+    await expect(row).toHaveCount(0, {
+      timeout: waitForExpiry ? 80000 : 15000,
+    });
     expect(
       (
         await request.post(`/api/rooms/${room.id}/native-media-token`, {
@@ -209,42 +229,4 @@ test("real SFU members survive a reconnect, then an empty room expires and disap
   } finally {
     await participantContext.close();
   }
-});
-test("room accordion and creation dialog fit a mobile viewport", async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await signIn(page);
-  const name = `Mobile friends ${Date.now()}`;
-  await page.getByRole("button", { name: "+ New room", exact: true }).click();
-  await page.getByLabel("Room name", { exact: true }).fill(name);
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth + 1,
-    ),
-  ).toBe(true);
-  await page.getByRole("button", { name: "Create room", exact: true }).click();
-  const row = page.getByRole("button", { name: new RegExp(name) });
-  await expect(row).toHaveAttribute("aria-expanded", "true");
-  await expect(
-    page.getByRole("button", { name: "Copy invite", exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Close room", exact: true }),
-  ).toBeVisible();
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth + 1,
-    ),
-  ).toBe(true);
-  await page.screenshot({
-    path: test.info().outputPath("rooms-mobile.png"),
-    fullPage: true,
-  });
-  await page.getByRole("button", { name: "Close room", exact: true }).click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Close room", exact: true })
-    .click();
-  await expect(row).toHaveCount(0);
 });

@@ -5,7 +5,7 @@ test("administrator can inspect an animated guest picture, delete it, and block 
   page,
   request,
   baseURL,
-}, testInfo) => {
+}) => {
   const origin = baseURL!;
   const created = await request.post("/api/rooms", {
     headers: {
@@ -49,10 +49,6 @@ test("administrator can inspect an animated guest picture, delete it, and block 
       picture.evaluate((image: HTMLImageElement) => image.naturalWidth),
     )
     .toBe(128);
-  await page.screenshot({
-    path: testInfo.outputPath("guest-profiles.png"),
-    fullPage: true,
-  });
   await card
     .getByRole("button", { name: "Block uploads", exact: true })
     .click();
@@ -90,8 +86,6 @@ test("administrator can inspect an animated guest picture, delete it, and block 
     headers: { Origin: origin },
   });
   expect(
-    await page.evaluate(() =>
-      JSON.stringify({ ...localStorage, ...sessionStorage }),
-    ),
-  ).toBe("{}");
+    await page.evaluate(() => localStorage.length + sessionStorage.length),
+  ).toBe(0);
 });

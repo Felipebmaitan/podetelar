@@ -77,6 +77,8 @@ jobs:
           exit "$status"
       - run: npm run smoke -- --restart-app
       - name: Check desktop administrator UI
+        env:
+          PODETELAR_TEST_REAL_EXPIRY: ${{ github.event_name != 'pull_request' && '1' || '0' }}
         run: npm run test:admin
       - name: Export the tested SFU image
         if: github.event_name == 'push' && steps.inputs.outputs.key

@@ -52,7 +52,16 @@ jobs:
           LIVEKIT_USAGE_IMAGE: podetelar/livekit-usage:1.13.11
           STATE_DIR: /tmp/podetelar-production-config-check
           PUBLIC_URL: https://stream.example:8443
-      - run: docker compose up --build -d --wait
+      # Cache only the final image. The Dockerfile runs both patched Go suites.
+      - uses: actions/cache@v4
+        id: sfu
+        with:
+          path: ${{ runner.temp }}/livekit.tar
+          key: livekit-v1-${{ runner.arch }}-${{ hashFiles('deploy/livekit-usage/**', '.dockerignore', 'compose.yaml') }}
+      - name: Start the freshly built app and patched SFU
+        env:
+          SFU_CACHE_HIT: ${{ steps.sfu.outputs.cache-hit }}
+        run: bash .github/scripts/start-containers.sh
       - run: npm run smoke -- --restart-app
       - run: npx playwright install --with-deps chromium
       - name: Check desktop administrator UI

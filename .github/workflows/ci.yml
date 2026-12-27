@@ -54,11 +54,33 @@ jobs:
           LIVEKIT_USAGE_IMAGE: podetelar/livekit-usage:1.13.11
           STATE_DIR: /tmp/podetelar-production-config-check
           PUBLIC_URL: https://stream.example:8443
-      - run: docker compose up --build -d --wait
+      # Only successful main pushes seed the SFU cache. Always run both Go
+      # suites on main, manual dispatches and PRs without an exact match.
+      - name: Identify the SFU source tree and upstream image digests
+        id: inputs
+        run: bash .github/scripts/sfu-cache-key.sh
+      - uses: actions/cache/restore@v4
+        if: github.event_name == 'pull_request' && steps.inputs.outputs.key
+        id: sfu
+        with:
+          path: ${{ runner.temp }}/livekit.tar
+          key: ${{ steps.inputs.outputs.key }}-${{ runner.arch }}-${{ hashFiles('.dockerignore', 'compose.yaml', '.github/compose.ci.yaml') }}
+      - name: Start the freshly built app and patched SFU
+        env:
+          SFU_CACHE_HIT: ${{ steps.sfu.outputs.cache-hit }}
+        run: bash .github/scripts/start-containers.sh
       - run: npm run smoke -- --restart-app
       - run: npx playwright install --with-deps chromium
       - name: Check desktop administrator UI
         run: npm run test:admin
+      - name: Export the tested SFU image
+        if: github.event_name == 'push' && steps.inputs.outputs.key
+        run: docker save -o "$RUNNER_TEMP/livekit.tar" "$(docker compose config --images livekit)"
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'push' && steps.inputs.outputs.key
+        with:
+          path: ${{ runner.temp }}/livekit.tar
+          key: ${{ steps.inputs.outputs.key }}-${{ runner.arch }}-${{ hashFiles('.dockerignore', 'compose.yaml', '.github/compose.ci.yaml') }}
       - name: Retain browser failure screenshots
         if: failure()
         uses: actions/upload-artifact@v4

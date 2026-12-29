@@ -376,7 +376,7 @@ test("native playback receives stereo game audio while rejecting Discord and Voi
       ),
     ).toBe(true);
     expect(audio.every((a) => a.tones[1]! < 0.003)).toBe(true);
-    expect(mixer.exitCode).toBeNull();
+    await mixer.expectRendered();
     expect(audio.every((a) => a.tones[2]! < 0.003)).toBe(true);
     // The separate native receiver must not be recaptured into the sender's
     // desktop mix: feedback amplified this 0.02 tone well beyond 0.03.

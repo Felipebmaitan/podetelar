@@ -239,9 +239,21 @@ fn run() -> Result<()> {
             let pipeline = gstreamer::parse::launch(&description)?
                 .downcast::<gstreamer::Pipeline>()
                 .map_err(|_| anyhow::anyhow!("Invalid audio fixture."))?;
+            // Exclusion tests need proof that this process actually rendered
+            // its tone. The observer only opens this fixture's own loopback.
+            let measure = std::env::args().nth(4).as_deref() == Some("--measure-output");
+            let events = measure.then(av_qualification::Events::new);
+            let observer = events
+                .clone()
+                .map(av_qualification::Observer::start)
+                .transpose()?;
             pipeline.set_state(gstreamer::State::Playing)?;
-            std::thread::sleep(Duration::from_secs(45));
+            std::thread::sleep(Duration::from_secs(if measure { 20 } else { 45 }));
             pipeline.set_state(gstreamer::State::Null)?;
+            drop(observer);
+            if let Some(events) = events {
+                println!("{}", events.report());
+            }
         }
         Some("--qualify-audio") => {
             let mut input = String::new();

@@ -58,11 +58,38 @@ export function toneFixtures(directory: string) {
     application: game.toLowerCase(),
     game: (frequency = 440, rate = 48_000) => start(game, frequency, rate),
     discord: () => start(discord, 880),
-    voicemeeter: (frequency = 880) => {
+    voicemeeter: (frequency: 880 | 1320 = 880) => {
       // Model Banana's monitor output as a separate Windows render session.
       const mixer = join(directory, "voicemeeterpro_x64.exe");
       copyFileSync(tone, mixer);
-      return start(mixer, frequency);
+      const output = nativeRequest(
+        "--audio-tone",
+        {},
+        [String(frequency), "48000", "--measure-output"],
+        mixer,
+      );
+      children.push(output.child);
+      return {
+        async expectRendered() {
+          const report = (await output.result) as {
+            available: boolean;
+            outputWindows: { second: number; tones: number[] }[];
+          };
+          expect(report.available).toBe(true);
+          // Require the marker in the mixer's own loopback during both
+          // steady portions of the capture, even if the shared mix is silent.
+          const index = frequency === 880 ? 1 : 2;
+          for (const second of [3, 4, 12, 13]) {
+            const window = report.outputWindows.find(
+              (w) => w.second === second,
+            );
+            expect(
+              window?.tones[index],
+              `mixer output at ${second}s`,
+            ).toBeGreaterThan(0.005);
+          }
+        },
+      };
     },
     stop: () => {
       for (const child of children) if (child.exitCode === null) child.kill();
@@ -74,8 +101,9 @@ export function nativeRequest(
   option: string,
   request: unknown,
   args: string[] = [],
+  executable = nativeExecutable(),
 ) {
-  const child = spawn(nativeExecutable(), [option, ...args], {
+  const child = spawn(executable, [option, ...args], {
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
   });

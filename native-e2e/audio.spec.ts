@@ -43,7 +43,6 @@ test("desktop mix excludes Discord, VoiceMeeter and owned playback across proces
       }, 5500),
     );
     const metrics = (await capture.result) as AudioMetrics;
-    expect(mixer.exitCode).toBeNull();
     expect(metrics.frames).toBeGreaterThan(48000 * 12);
     expect(metrics.tones[0]).toBeGreaterThan(0.005);
     // Starting/stopping the game produces broadband transients. Measure tone
@@ -65,6 +64,7 @@ test("desktop mix excludes Discord, VoiceMeeter and owned playback across proces
       seconds: 4,
     });
     const excluded = (await capture.result) as AudioMetrics;
+    await mixer.expectRendered();
     expect(excluded.frames).toBeGreaterThan(48000 * 3);
     expect(excluded.tones[0]).toBeLessThan(0.0002);
     expect(excluded.tones[1]).toBeLessThan(0.0002);

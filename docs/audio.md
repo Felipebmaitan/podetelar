@@ -74,8 +74,10 @@ retained or uploaded.
 `native-room.spec.ts` sends the generated game fixture through the actual SFU and
 native receiver. Its left/right tones differ (440/660 Hz), allowing channel
 separation to be measured. Separate Discord (880 Hz) and VoiceMeeter (1320 Hz)
-tones check for leakage. It also checks explicit RTP subscription traffic
-stopping and rewatch. These tests use named processes. To verify a real
+tones check for leakage. In both tests the mixer fixture measures its own
+process loopback to confirm it rendered its tone during the test. The room
+suite also checks explicit RTP subscription traffic stopping and rewatch.
+These tests use named processes. To verify a real
 VoiceMeeter setup, route Discord and a game to the publisher's headphones on
 separate strips, then share the monitor. A viewer speaking in Discord should
 hear the game once and no return of their own voice through the share. Repeat

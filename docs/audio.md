@@ -15,11 +15,18 @@ into another application's output, such as monitored microphone audio, is still
 that application's output. System sounds without an attributable process and
 inaccessible/protected processes are omitted; this is not an unfiltered system mix.
 
-NVIDIA Broadcast and its process descendants are also excluded: its processed
-desktop output can otherwise reintroduce Discord and watched-stream audio as a
-second mixed copy. Original application audio is captured directly. This protects
-the observed proxy; arbitrary third-party applications that replay or monitor
-other audio remain subject to the output-routing limitation above.
+PodeTelar excludes NVIDIA Broadcast and VoiceMeeter (Standard, Banana and
+Potato) by executable name, along with their child processes. Even when Discord
+is muted on the mixer's virtual output, the headphone mix can contain both
+Discord and the game. Adding that mix to the game's own audio would send the
+game twice and return viewers' voices. The game's own audio session remains
+eligible even on a virtual device. Audio available only through an excluded
+mixer is omitted.
+
+If you hear your voice returning during a monitor share, have the publisher
+share the game window instead. If that stops the echo, check for other apps
+monitoring the call. A renamed mixer or another app replaying the call can
+still enter the desktop mix.
 
 There is no audio-source selector in the UI. The lower-level executable-path and
 exclusion modes remain available to diagnostic fixtures. Application loopback
@@ -54,14 +61,27 @@ and mute still apply in the WebRTC mixer before either output receives PCM.
 
 ## Verification
 
-`npm run native:test` exercises selection, exclusions, restarts, PID reuse and protected descendant rules. With the native runtime and a working audio endpoint, `npm run native:e2e -- audio.spec.ts` checks actual process loopbacks using quiet generated tones: game 440 Hz, Discord 880 Hz, and our native playback fixture 1320 Hz. The game and Discord fixture processes restart during capture. A second capture excludes the game explicitly. Only bounded spectral summaries are returned; no recording is retained or uploaded. Restart clicks have broadband energy, so rejection is measured in steady windows before and after the restart.
+`npm run native:test` exercises selection, exclusions, restarts, PID reuse and
+protected descendant rules. With the native runtime and a working audio endpoint,
+`npm run native:e2e -- audio.spec.ts` checks actual process loopbacks using quiet
+generated tones. A `voicemeeterpro_x64.exe` fixture plays a second copy of the
+Discord tone (880 Hz) alongside the game (440 Hz) and native playback (1320 Hz).
+The game and Discord fixtures restart during capture. Rejection is measured in
+steady windows to avoid restart clicks. A second capture excludes the game
+explicitly. Only bounded spectral summaries are returned. No recording is
+retained or uploaded.
 
 `native-room.spec.ts` sends the generated game fixture through the actual SFU and
 native receiver. Its left/right tones differ (440/660 Hz), allowing channel
-separation and Discord rejection to be measured. It also checks explicit RTP
-subscription traffic stopping and rewatch. Synthetic fixtures do not establish
-real-game, headset-switching or an evening of friends' usage; those remain field
-qualification work.
+separation to be measured. Separate Discord (880 Hz) and VoiceMeeter (1320 Hz)
+tones check for leakage. In both tests the mixer fixture measures its own
+process loopback to confirm it rendered its tone during the test. The room
+suite also checks explicit RTP subscription traffic stopping and rewatch.
+These tests use named processes. To verify a real
+VoiceMeeter setup, route Discord and a game to the publisher's headphones on
+separate strips, then share the monitor. A viewer speaking in Discord should
+hear the game once and no return of their own voice through the share. Repeat
+after restarting the mixer.
 
 `output-recovery.spec.ts` exercises the normal output and the conversion path
 through the actual SFU and a Windows render endpoint. The conversion case uses

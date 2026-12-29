@@ -325,7 +325,7 @@ test("an H.264-only watcher triggers publication fallback and keeps watching", a
   }
 });
 
-test("native playback receives stereo game audio while rejecting Discord", async ({
+test("native playback receives stereo game audio while rejecting Discord and VoiceMeeter", async ({
   request,
   baseURL,
 }, testInfo) => {
@@ -351,6 +351,8 @@ test("native playback receives stereo game audio while rejecting Discord", async
   tones.game();
   tones.discord();
   try {
+    // A separate marker distinguishes mixer leakage from direct Discord audio.
+    const mixer = tones.voicemeeter(1320);
     const [, watched] = await Promise.all([
       sender.result,
       receiver.result as Promise<Received>,
@@ -374,6 +376,8 @@ test("native playback receives stereo game audio while rejecting Discord", async
       ),
     ).toBe(true);
     expect(audio.every((a) => a.tones[1]! < 0.003)).toBe(true);
+    await mixer.expectRendered();
+    expect(audio.every((a) => a.tones[2]! < 0.003)).toBe(true);
     // The separate native receiver must not be recaptured into the sender's
     // desktop mix: feedback amplified this 0.02 tone well beyond 0.03.
     expect(audio.every((a) => a.tones[0]! < 0.03)).toBe(true);

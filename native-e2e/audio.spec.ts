@@ -12,7 +12,7 @@ type AudioMetrics = {
   windows: { second: number; tones: number[] }[];
 };
 
-test("desktop mix excludes Discord and owned playback across process restarts", async ({}, testInfo) => {
+test("desktop mix excludes Discord, VoiceMeeter and owned playback across process restarts", async ({}, testInfo) => {
   // Unrelated desktop sound can contain these frequencies. Enumerate before
   // starting the fixtures; keep the original rejection thresholds unchanged.
   const background = await backgroundAudioExclusions();
@@ -22,6 +22,7 @@ test("desktop mix excludes Discord and owned playback across process restarts", 
   const timers: ReturnType<typeof setTimeout>[] = [];
   let capture: ReturnType<typeof nativeRequest> | undefined;
   try {
+    const mixer = fixtures.voicemeeter();
     await delay(1500);
     capture = nativeRequest("--qualify-audio", {
       choice: { mode: "desktop" },
@@ -63,11 +64,12 @@ test("desktop mix excludes Discord and owned playback across process restarts", 
       seconds: 4,
     });
     const excluded = (await capture.result) as AudioMetrics;
+    await mixer.expectRendered();
     expect(excluded.frames).toBeGreaterThan(48000 * 3);
     expect(excluded.tones[0]).toBeLessThan(0.0002);
     expect(excluded.tones[1]).toBeLessThan(0.0002);
     console.log(
-      "Windows application loopback: game captured, Discord/owned playback excluded, restarted game recovered, explicit exclusion verified.",
+      "Windows application loopback: game captured, Discord/VoiceMeeter/owned playback fixtures excluded, restarted game recovered, explicit exclusion verified.",
     );
   } finally {
     for (const timer of timers) clearTimeout(timer);

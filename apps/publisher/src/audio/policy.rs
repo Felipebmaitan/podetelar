@@ -60,10 +60,7 @@ impl Inventory {
                         == Some(image)
                 })
                 || discord(current)
-                // Broadcast can render a processed copy of the entire desktop,
-                // including Discord and our playback. Capture original apps,
-                // never this second mixed copy or any of its child processes.
-                || current.name.eq_ignore_ascii_case("nvidia broadcast.exe")
+                || desktop_mixer(&current.name)
                 || current
                     .image
                     .as_ref()
@@ -154,6 +151,22 @@ impl Inventory {
         roots.sort_by_key(|root| (root.pid, root.created));
         roots
     }
+}
+
+// A monitor mix can replay games, Discord and our playback under a different
+// PID. Skip the mixer tree while keeping the original applications eligible.
+fn desktop_mixer(name: &str) -> bool {
+    [
+        "nvidia broadcast.exe",
+        "voicemeeter.exe",
+        "voicemeeter_x64.exe",
+        "voicemeeterpro.exe",
+        "voicemeeterpro_x64.exe",
+        "voicemeeter8.exe",
+        "voicemeeter8x64.exe",
+    ]
+    .iter()
+    .any(|mixer| name.eq_ignore_ascii_case(mixer))
 }
 
 fn discord(process: &Process) -> bool {
@@ -265,19 +278,34 @@ mod tests {
         );
     }
     #[test]
-    fn processed_desktop_proxy_and_its_helpers_cannot_reintroduce_excluded_audio() {
+    fn desktop_mixers_and_their_helpers_cannot_reintroduce_excluded_audio() {
+        for name in [
+            "NVIDIA Broadcast.exe",
+            "VoiceMeeter.exe",
+            "VoiceMeeter_X64.exe",
+            "VoiceMeeterPro.exe",
+            "VoiceMeeterPro_x64.exe",
+            "VoiceMeeter8.exe",
+            "VoiceMeeter8x64.exe",
+        ] {
+            assert_mixer_excluded(name);
+        }
+    }
+
+    fn assert_mixer_excluded(name: &str) {
         let state = inventory(
             vec![
                 process(1, 0, "publisher.exe"),
                 process(6, 0, "game.exe"),
-                process(9, 0, "NVIDIA Broadcast.exe"),
+                process(9, 0, name),
                 process(10, 9, "audio-helper.exe"),
             ],
             &[6, 9, 10],
         );
         assert_eq!(
             state.roots(&Choice::Desktop, &[], owner()),
-            vec![Identity { pid: 6, created: 6 }]
+            vec![Identity { pid: 6, created: 6 }],
+            "{name}"
         );
         assert!(
             state
@@ -295,6 +323,17 @@ mod tests {
                 .map(|a| a.label.as_str())
                 .collect::<Vec<_>>(),
             vec!["game.exe"]
+        );
+    }
+
+    #[test]
+    fn mixer_exclusion_does_not_match_unrelated_apps_by_prefix_or_directory() {
+        let mut game = process(6, 0, "voicemeeter-game.exe");
+        game.image = Some("c:/voicemeeter/voicemeeter-game.exe".into());
+        let state = inventory(vec![game], &[6]);
+        assert_eq!(
+            state.roots(&Choice::Desktop, &[], owner()),
+            vec![Identity { pid: 6, created: 6 }]
         );
     }
 

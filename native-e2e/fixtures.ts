@@ -58,6 +58,12 @@ export function toneFixtures(directory: string) {
     application: game.toLowerCase(),
     game: (frequency = 440, rate = 48_000) => start(game, frequency, rate),
     discord: () => start(discord, 880),
+    voicemeeter: (frequency = 880) => {
+      // Model Banana's monitor output as a separate Windows render session.
+      const mixer = join(directory, "voicemeeterpro_x64.exe");
+      copyFileSync(tone, mixer);
+      return start(mixer, frequency);
+    },
     stop: () => {
       for (const child of children) if (child.exitCode === null) child.kill();
     },
